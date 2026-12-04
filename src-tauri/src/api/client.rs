@@ -1899,19 +1899,27 @@ impl ValorantAPI {
     /// Like [`get_match_history`], but `None` means the request failed (retry).
     /// `Some(vec)` is a successful parse — empty when the player has no games.
     pub async fn get_match_history_opt(&self, puuid: &str, count: u32) -> Option<Vec<String>> {
+        Some(
+            self.get_match_history_entries(puuid, count)
+                .await?
+                .into_iter()
+                .map(|entry| entry.match_id)
+                .collect(),
+        )
+    }
+
+    pub async fn get_match_history_entries(
+        &self,
+        puuid: &str,
+        count: u32,
+    ) -> Option<Vec<MatchHistoryEntry>> {
         let url = self.pd_url(&format!(
             "/match-history/v1/history/{}?startIndex=0&endIndex={}",
             puuid, count
         ));
 
         match self.get_remote_ex::<MatchHistoryResponse>(&url).await {
-            RemoteResult::Ok(data) => Some(
-                data.history
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|h| h.match_id)
-                    .collect(),
-            ),
+            RemoteResult::Ok(data) => Some(data.history.unwrap_or_default()),
             _ => None,
         }
     }

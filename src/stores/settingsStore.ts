@@ -89,6 +89,7 @@ interface SettingsStore extends SettingsState {
   restoreWindowPosition: () => Promise<void>;
   saveCurrentPosition: () => Promise<void>;
   hideWindow: () => Promise<void>;
+  showWindow: () => Promise<void>;
   isWindowVisible: boolean;
   toggleWindow: () => Promise<void>;
   contactInfo: ContactInfo | null;
@@ -217,38 +218,64 @@ async function concealWindow(
   win: Awaited<ReturnType<typeof getCurrentWindow>>,
   { windowStyle, minimizeToTray }: { windowStyle: WindowStyle; minimizeToTray: boolean },
 ) {
-  if (minimizeToTray) {
-    if (windowStyle === "docked") {
-      await slideWindow(win, "out");
-    }
-    await win.hide();
-    await setWebviewVisible(false);
-    return;
+  if (minimizeToTray && windowStyle === "docked") {
+    await slideWindow(win, "out");
   }
-  await win.minimize();
+  await setOverlayWindowVisibility(minimizeToTray ? "hidden" : "minimized");
   await setWebviewVisible(false);
+}
+
+async function setOverlayWindowVisibility(visibility: "hidden" | "minimized" | "shown") {
+  await invokeCommand("set_overlay_window_visibility", { visibility }, { suppressErrorToast: true });
 }
 
 async function revealWindow(
   win: Awaited<ReturnType<typeof getCurrentWindow>>,
-  windowStyle: WindowStyle,
-  fromMinimize: boolean,
+  { windowStyle, restoreWindowPosition }: SettingsStore,
+  shown: boolean,
+  explicitLaunch: boolean,
 ) {
+  const panels = usePanelStore.getState();
+  const minimized = await win.isMinimized();
+  const animate = windowStyle === "docked" && !minimized && !explicitLaunch;
+
+  // A minimized Windows window reports off-screen bounds. Lay it out after restoring it.
+  if (!minimized) {
+    if (!shown && windowStyle === "free") await restoreWindowPosition();
+    await panels.syncWindowToState();
+  }
+  if (animate) await positionOffScreen(win);
+  if (!shown) await setOverlayWindowVisibility("shown");
   await setWebviewVisible(true);
-  if (fromMinimize) {
-    await win.unminimize();
-    await win.show();
-    await win.setFocus();
-    return;
+  if (animate) await slideWindow(win, "in");
+
+  // A free-mode hotkey reveal should leave the current foreground app focused.
+  if (explicitLaunch || windowStyle === "docked") await win.setFocus();
+  await panels.syncWindowToState({ restore: true });
+}
+
+async function changeWindowVisibility(action: "hide" | "show" | "toggle") {
+  if (isToggling) return;
+  isToggling = true;
+  try {
+    const settings = useSettingsStore.getState();
+    const win = getCurrentWindow();
+    const shown = await isOverlayShown(win);
+    if (action === "hide" || (action === "toggle" && shown)) {
+      await settings.saveCurrentPosition();
+      await concealWindow(win, settings);
+      useSettingsStore.setState({ isWindowVisible: false });
+      // Keep a real player/settings/shop pane; only drop a hollow expanded frame.
+      await usePanelStore.getState().syncWindowToState();
+    } else {
+      await revealWindow(win, settings, shown, action === "show");
+      useSettingsStore.setState({ isWindowVisible: true });
+    }
+  } catch (error) {
+    console.error(`Failed to ${action} overlay window:`, error);
+  } finally {
+    isToggling = false;
   }
-  if (windowStyle === "docked") {
-    await positionOffScreen(win);
-  }
-  await win.show();
-  if (windowStyle === "docked") {
-    await slideWindow(win, "in");
-  }
-  await win.setFocus();
 }
 
 export const useSettingsStore = create<SettingsStore>()(
@@ -465,58 +492,9 @@ export const useSettingsStore = create<SettingsStore>()(
         }
       },
 
-      hideWindow: async () => {
-        if (isToggling) return;
-        isToggling = true;
-        try {
-          const win = getCurrentWindow();
-          await get().saveCurrentPosition();
-          await concealWindow(win, get());
-          set({ isWindowVisible: false });
-          // Keep a real player/settings/shop pane; only drop a hollow expanded frame.
-          await usePanelStore.getState().syncWindowToState();
-        } catch (error) {
-          console.error("Failed to hide window:", error);
-        } finally {
-          isToggling = false;
-        }
-      },
-
-      toggleWindow: async () => {
-        if (isToggling) return;
-        isToggling = true;
-
-        try {
-          const win = getCurrentWindow();
-          const { windowStyle } = get();
-          const shown = await isOverlayShown(win);
-
-          if (shown) {
-            await get().saveCurrentPosition();
-            await concealWindow(win, get());
-            set({ isWindowVisible: false });
-            await usePanelStore.getState().syncWindowToState();
-          } else {
-            // Heal width/state before sliding in — empty expanded chrome is a hide/show bug.
-            await usePanelStore.getState().syncWindowToState();
-            const minimized = await win.isMinimized();
-            // Free mode reopens where the user last dragged it.
-            const { windowPosition } = get();
-            if (windowStyle === "free" && !minimized && windowPosition) {
-              await positionMainOverlay(windowPosition.x, windowPosition.y);
-            }
-            await revealWindow(win, windowStyle, minimized);
-            // WebView2/native bounds may change during show/unminimize. Restore
-            // the open pane after the window is visible, bypassing cached geometry.
-            await usePanelStore.getState().syncWindowToState({ restore: true });
-            set({ isWindowVisible: true });
-          }
-        } catch (error) {
-          console.error("Failed to toggle window:", error);
-        } finally {
-          isToggling = false;
-        }
-      },
+      hideWindow: () => changeWindowVisibility("hide"),
+      showWindow: () => changeWindowVisibility("show"),
+      toggleWindow: () => changeWindowVisibility("toggle"),
 
       setWindowStyle: async (style: WindowStyle) => {
         set({ windowStyle: style });

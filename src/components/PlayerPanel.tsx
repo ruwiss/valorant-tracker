@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useId, useLayoutEffect } from "react";
+import { createPortal } from "react-dom";
 import { invokeCommand } from "../utils/ipc";
 import { useChatStore } from "../stores/chatStore";
 import { useGameStore } from "../stores/gameStore";
@@ -20,13 +21,75 @@ import {
 import { ChevronLeft, ChevronRight, Copy, Languages, LoaderCircle, Users, UserPlus, Check, Clock } from "lucide-react";
 import { noteFor, usePlayerNotesStore } from "../stores/playerNotesStore";
 
-const regularsCache = new Map<string, FrequentTeammatesResponse>();
+const regularsCache = new Map<string, { data: FrequentTeammatesResponse; expiresAt: number }>();
 let regularsCooldownUntil = 0;
-let regularsScanInFlight = false;
+let regularsScanInFlight: Promise<void> | null = null;
 
 /** Must stay in sync with `get_frequent_teammates` in commands.rs. */
 const REGULARS_LOOKBACK = 12;
 const REGULARS_COOLDOWN_SECS = 20;
+
+function getCachedRegulars(puuid: string) {
+	const cached = regularsCache.get(puuid);
+	return cached && cached.expiresAt > Date.now() ? cached.data : undefined;
+}
+
+function LastPlayedTooltip({ id, anchor, timestamp }: {
+	id: string;
+	anchor: HTMLElement;
+	timestamp: number | null | undefined;
+}) {
+	const { t, locale } = useI18n();
+	const [position, setPosition] = useState<{ left: number; right: number; top?: number; bottom?: number } | null>(null);
+	useLayoutEffect(() => {
+		const scrollArea = anchor.closest("[data-regulars-scroll]");
+		const updatePosition = () => {
+			const row = anchor.getBoundingClientRect();
+			const viewport = scrollArea?.getBoundingClientRect();
+			if (!viewport || row.bottom <= viewport.top || row.top >= viewport.bottom) {
+				setPosition(null);
+				return;
+			}
+			const top = Math.max(row.top, viewport.top);
+			const bottom = Math.min(row.bottom, viewport.bottom);
+			setPosition({
+				left: Math.max(8, row.left),
+				right: Math.max(8, window.innerWidth - row.right),
+				...(top >= 56 || window.innerHeight - bottom < 56
+					? { bottom: window.innerHeight - top + 4 }
+					: { top: bottom + 4 }),
+			});
+		};
+		updatePosition();
+		scrollArea?.addEventListener("scroll", updatePosition);
+		window.addEventListener("resize", updatePosition);
+		return () => {
+			scrollArea?.removeEventListener("scroll", updatePosition);
+			window.removeEventListener("resize", updatePosition);
+		};
+	}, [anchor]);
+
+	if (!position) return null;
+	let text = t("player.regularsTimeUnknown");
+	if (timestamp && Number.isFinite(timestamp)) {
+		const minutes = Math.floor(Math.max(0, Date.now() - timestamp) / 60_000);
+		const relative = new Intl.RelativeTimeFormat(locale);
+		const minutesPerDay = 24 * 60;
+		if (minutes < 1) text = t("lastMatch.justNow");
+		else if (minutes < 60) text = relative.format(-minutes, "minute");
+		else if (minutes < minutesPerDay) text = relative.format(-Math.floor(minutes / 60), "hour");
+		else text = relative.format(-Math.floor(minutes / minutesPerDay), "day");
+	}
+
+	return createPortal(
+		<div className="pointer-events-none fixed z-50 flex justify-end" style={position}>
+			<div id={id} role="tooltip" className="max-w-full rounded-md border border-white/15 bg-card px-2 py-1 text-right text-[10px] font-semibold leading-tight text-primary shadow-lg">
+				{text}
+			</div>
+		</div>,
+		document.body,
+	);
+}
 
 // Resolve a Google-detected source language code (e.g. "ru", "ja") to a short
 // human-readable name in the active UI locale (e.g. "Russian" / "Rusça").
@@ -215,6 +278,9 @@ export function PlayerPanel() {
 	const [cooldownLeft, setCooldownLeft] = useState(0);
 	const [cooldownGen, setCooldownGen] = useState(0);
 	const [regularsAgents, setRegularsAgents] = useState<FrequentAgentPick[]>([]);
+	const regularsLoadedFor = useRef<string | null>(null);
+	const regularsTooltipId = useId();
+	const [regularsTooltip, setRegularsTooltip] = useState<{ mate: FrequentTeammate; anchor: HTMLElement } | null>(null);
 	const setPlayerNote = usePlayerNotesStore((s) => s.setNote);
 	const storedNote = usePlayerNotesStore((s) =>
 		selectedPlayer ? noteFor(s.notes, selectedPlayer.puuid) : "",
@@ -691,7 +757,13 @@ export function PlayerPanel() {
 		return () => clearInterval(timer);
 	}, [playerSubView, selectedPlayer?.puuid, regularsLoading, cooldownGen]);
 
-	const applyCachedRegulars = (data: FrequentTeammatesResponse) => {
+	useEffect(() => {
+		regularsLoadedFor.current = null;
+		setRegularsTooltip(null);
+	}, [playerSubView, selectedPlayer?.puuid]);
+
+	const applyCachedRegulars = (data: FrequentTeammatesResponse, puuid: string) => {
+		regularsLoadedFor.current = puuid;
 		setRegularsError(null);
 		setRegulars(data.teammates || []);
 		setRegularsAgents((data.top_agents || []).slice(0, 3));
@@ -701,10 +773,19 @@ export function PlayerPanel() {
 	const stillThisPlayer = (puuid: string) =>
 		usePanelStore.getState().selectedPlayer?.puuid === puuid;
 
+	const showRegularsError = (puuid: string) => {
+		if (!stillThisPlayer(puuid)) return;
+		regularsLoadedFor.current = puuid;
+		setRegularsError(t("player.regularsError"));
+		setRegulars([]);
+		setRegularsAgents([]);
+	};
+
 	const applyRegularsResult = (data: FrequentTeammatesResponse, puuid: string) => {
 		if (data.status === "rate_limited") {
 			startCooldown(data.retry_after_secs || REGULARS_COOLDOWN_SECS);
-			if (stillThisPlayer(puuid) && usePanelStore.getState().playerSubView === "regulars" && !fromFriends) {
+			const { playerSubView, playerSource } = usePanelStore.getState();
+			if (stillThisPlayer(puuid) && playerSubView === "regulars" && playerSource !== "friends") {
 				setPlayerSubView("skins");
 			}
 			return;
@@ -713,29 +794,20 @@ export function PlayerPanel() {
 			if (!data.from_cache) {
 				startCooldown(data.retry_after_secs || REGULARS_COOLDOWN_SECS);
 			}
-			if (!stillThisPlayer(puuid)) return;
-			setRegularsError(t("player.regularsError"));
-			setRegulars([]);
-			setRegularsAgents([]);
+			showRegularsError(puuid);
 			return;
 		}
 		if (!data.from_cache) {
 			startCooldown(data.retry_after_secs || REGULARS_COOLDOWN_SECS);
 		}
-		regularsCache.set(puuid, data);
+		if (data.cache_for_ms) {
+			regularsCache.set(puuid, { data, expiresAt: Date.now() + data.cache_for_ms });
+		}
 		if (!stillThisPlayer(puuid)) return;
-		applyCachedRegulars(data);
+		applyCachedRegulars(data, puuid);
 	};
 
 	const fetchRegulars = async (puuid: string) => {
-		const cached = regularsCache.get(puuid);
-		if (cached?.status === "ok") {
-			applyCachedRegulars(cached);
-			return;
-		}
-		if (regularsScanInFlight) return;
-
-		regularsScanInFlight = true;
 		setRegularsLoading(true);
 		setRegularsError(null);
 		try {
@@ -746,19 +818,15 @@ export function PlayerPanel() {
 			);
 			if (!data) {
 				startCooldown(REGULARS_COOLDOWN_SECS);
-				if (stillThisPlayer(puuid)) {
-					setRegularsError(t("player.regularsError"));
-				}
+				showRegularsError(puuid);
 				return;
 			}
 			applyRegularsResult(data, puuid);
 		} catch {
 			startCooldown(REGULARS_COOLDOWN_SECS);
-			if (stillThisPlayer(puuid)) {
-				setRegularsError(t("player.regularsError"));
-			}
+			showRegularsError(puuid);
 		} finally {
-			regularsScanInFlight = false;
+			regularsScanInFlight = null;
 			setRegularsLoading(false);
 		}
 	};
@@ -766,28 +834,32 @@ export function PlayerPanel() {
 	useEffect(() => {
 		if (playerSubView !== "regulars" || !selectedPlayer?.puuid) return;
 		const puuid = selectedPlayer.puuid;
-		const cached = regularsCache.get(puuid);
-		if (cached?.status === "ok") {
-			applyCachedRegulars(cached);
+		if (regularsLoadedFor.current === puuid) return;
+		const cached = getCachedRegulars(puuid);
+		if (cached) {
+			applyCachedRegulars(cached, puuid);
 			return;
 		}
-		if (regularsCooldownUntil > Date.now() || regularsLoading || regularsScanInFlight) {
+		if (regularsLoading) return;
+		if (regularsScanInFlight) {
+			let active = true;
+			void regularsScanInFlight.then(() => {
+				if (active) setCooldownGen((generation) => generation + 1);
+			});
+			return () => { active = false; };
+		}
+		if (regularsCooldownUntil > Date.now()) {
 			if (!fromFriends) setPlayerSubView("skins");
 			syncCooldown();
 			return;
 		}
-		void fetchRegulars(puuid);
+		regularsScanInFlight = fetchRegulars(puuid);
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [playerSubView, selectedPlayer?.puuid, cooldownLeft === 0]);
+	}, [playerSubView, selectedPlayer?.puuid, cooldownLeft === 0, cooldownGen, regularsLoading]);
 
 	const openRegulars = () => {
 		if (!selectedPlayer) return;
-		if (regularsCache.has(selectedPlayer.puuid)) {
-			setHoveredWeapon(null);
-			setPlayerSubView("regulars");
-			return;
-		}
-		if (cooldownLeft > 0 || regularsLoading) return;
+		if (!getCachedRegulars(selectedPlayer.puuid) && (cooldownLeft > 0 || regularsLoading)) return;
 		setHoveredWeapon(null);
 		setPlayerSubView("regulars");
 	};
@@ -811,6 +883,13 @@ export function PlayerPanel() {
 		const namedCount = regulars.filter((r) => r.name).length;
 		return (
 			<div className="p-2 space-y-2">
+				{regularsTooltip && (
+					<LastPlayedTooltip
+						id={regularsTooltipId}
+						anchor={regularsTooltip.anchor}
+						timestamp={regularsTooltip.mate.last_played_at_ms}
+					/>
+				)}
 				{!fromFriends && (
 					<button
 						type="button"
@@ -921,20 +1000,20 @@ export function PlayerPanel() {
 										<button
 											key={mate.puuid}
 											type="button"
-											disabled={!canCopy}
+											aria-disabled={!canCopy}
+											aria-describedby={regularsTooltip?.mate.puuid === mate.puuid ? regularsTooltipId : undefined}
 											onClick={() => copyRegular(mate.name)}
+											onPointerEnter={(event) => {
+												if (event.pointerType !== "touch") setRegularsTooltip({ mate, anchor: event.currentTarget });
+											}}
+											onPointerLeave={() => setRegularsTooltip(null)}
+											onFocus={(event) => setRegularsTooltip({ mate, anchor: event.currentTarget })}
+											onBlur={() => setRegularsTooltip(null)}
 											className={`relative overflow-hidden flex w-full items-center gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors ${
 												canCopy
 													? "hover:bg-card/60 cursor-pointer"
 													: "opacity-50 cursor-default"
 											}`}
-											title={
-												mateIsAuthor
-													? t("player.authorHint")
-													: canCopy
-														? t("player.copy")
-														: t("player.hiddenProfile")
-											}
 										>
 											{mate.party_group != null && (
                                                 <span className="absolute left-0 top-1 bottom-1 w-[3px] rounded-r-full" style={{ backgroundColor: PARTY_COLORS[(mate.party_group - 1) % PARTY_COLORS.length] }} />
@@ -994,7 +1073,7 @@ export function PlayerPanel() {
 	};
 
 	const renderRegularsEntry = () => {
-		const cached = selectedPlayer ? regularsCache.has(selectedPlayer.puuid) : false;
+		const cached = !!(selectedPlayer && getCachedRegulars(selectedPlayer.puuid));
 		const coolingDown = cooldownLeft > 0 && !cached;
 		const busy = regularsLoading && !cached;
 		const blocked = coolingDown || busy;
@@ -1573,6 +1652,7 @@ export function PlayerPanel() {
 			{/* Skins / regulars content */}
 			<div
 				className="min-h-0 flex-1 overflow-y-auto"
+				data-regulars-scroll
 				onMouseLeave={() => setHoveredWeapon(null)}
 			>
 				{fromFriends || playerSubView === "regulars" ? (

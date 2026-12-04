@@ -14,14 +14,14 @@ Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
 } });
 const native = {
   x: 1540, y: 100, width: 380, height: 800, scale: 1,
-  visible: true, minimized: false, mutations: [], sizeGate: null,
+  visible: true, minimized: false, mutations: [], sizeGate: null, foreground: "game",
 };
 const monitor = { position: { x: 0, y: 0 }, size: { width: 1920, height: 1080 },
   workArea: { position: { x: 0, y: 0 }, size: { width: 1920, height: 1040 } }, scaleFactor: 1 };
 const win = {
   innerSize: async () => ({ width: native.width * native.scale, height: native.height * native.scale }),
   outerSize: async () => ({ width: native.width * native.scale, height: native.height * native.scale }),
-  outerPosition: async () => ({ x: native.x, y: native.y }),
+  outerPosition: async () => native.minimized ? { x: -32000, y: -32000 } : { x: native.x, y: native.y },
   scaleFactor: async () => native.scale,
   setSize: async (size) => {
     if (native.sizeGate) await native.sizeGate;
@@ -29,23 +29,34 @@ const win = {
     native.mutations.push(["size", size.width]);
   },
   setPosition: async (pos) => { native.x = pos.x; native.y = pos.y; native.mutations.push(["position", pos.x]); },
+  center: async () => {
+    const { position, size } = monitor.workArea;
+    native.x = position.x + (size.width - native.width * native.scale) / 2;
+    native.y = position.y + (size.height - native.height * native.scale) / 2;
+  },
   isVisible: async () => native.visible,
   isMinimized: async () => native.minimized,
   isMaximized: async () => false,
-  hide: async () => { native.visible = false; },
-  show: async () => { native.visible = true; },
-  minimize: async () => { native.minimized = true; },
-  unminimize: async () => { native.minimized = false; },
-  setFocus: async () => {},
+  show: async () => { native.visible = true; native.foreground = "overlay"; },
+  unminimize: async () => { native.minimized = false; native.foreground = "overlay"; },
+  setFocus: async () => { native.foreground = "overlay"; },
 };
-globalThis.__panelWindow = { win, monitor };
+globalThis.__panelWindow = { win, monitor, monitors: [monitor], invokeCommand: async (command, args) => {
+  if (command === "set_overlay_window_visibility") {
+    native.visible = args.visibility !== "hidden";
+    native.minimized = args.visibility === "minimized";
+    native.mutations.push(["visibility", args.visibility]);
+  }
+  return true;
+} };
 const windowModule = `
 export class LogicalSize { constructor(width, height) { this.width = width; this.height = height; } }
 export class PhysicalPosition { constructor(x, y) { this.x = x; this.y = y; } }
 export const getCurrentWindow = () => globalThis.__panelWindow.win;
 export const currentMonitor = async () => globalThis.__panelWindow.monitor;
-export const monitorFromPoint = async () => globalThis.__panelWindow.monitor;
-export const availableMonitors = async () => [globalThis.__panelWindow.monitor];
+export const availableMonitors = async () => globalThis.__panelWindow.monitors;
+export const monitorFromPoint = async (x, y) => globalThis.__panelWindow.monitors.find(({ position, size }) =>
+  x >= position.x && x < position.x + size.width && y >= position.y && y < position.y + size.height);
 `;
 const mocks = {
   "@tauri-apps/api/window": windowModule,
@@ -54,7 +65,7 @@ const mocks = {
 registerHooks({
   resolve(specifier, context, next) {
     let source = mocks[specifier];
-    if (specifier.endsWith("/utils/ipc")) source = "export const invokeCommand = async () => true;";
+    if (specifier.endsWith("/utils/ipc")) source = "export const invokeCommand = (...args) => globalThis.__panelWindow.invokeCommand(...args);";
     if (specifier.endsWith("/lib/i18n")) source = "export const useI18n = { getState: () => ({ t: (key) => key }) };";
     if (source) return { url: "data:text/javascript," + encodeURIComponent(source), shortCircuit: true };
     if (specifier.startsWith(".") && context.parentURL?.startsWith("file:")) {
@@ -74,13 +85,15 @@ registerHooks({
 const { usePanelStore: panel, mainOverlayPosition } = await import("../src/stores/panelStore.ts");
 const { useChatStore: chat } = await import("../src/stores/chatStore.ts");
 const { useSettingsStore: settings } = await import("../src/stores/settingsStore.ts");
+const { onOverlayHotkey } = await import("../src/lib/overlayHotkey.ts");
 const defaultChatSidePanel = settings.getState().chatSidePanel;
 const settle = () => panel.getState().syncWindowToState();
 beforeEach(async () => {
   chat.getState().setIsOpen(false);
   await panel.getState().close();
-  Object.assign(native, { x: 1540, y: 100, width: 380, scale: 1, visible: true, minimized: false, mutations: [], sizeGate: null });
+  Object.assign(native, { x: 1540, y: 100, width: 380, scale: 1, visible: true, minimized: false, mutations: [], sizeGate: null, foreground: "game" });
   monitor.position.x = 0; monitor.workArea.position.x = 0;
+  globalThis.__panelWindow.monitors = [monitor];
   settings.setState({ chatSidePanel: true, windowStyle: "free", minimizeToTray: true, windowPosition: null });
 });
 
@@ -170,6 +183,53 @@ test("taskbar minimize also preserves the attached chat", async () => {
   assert.equal(native.minimized, false);
   assert.equal(native.width, 780);
   assert.equal(native.x, 1140);
+});
+
+const secondary = {
+  position: { x: -2560, y: -360 }, size: { width: 2560, height: 1440 },
+  workArea: { position: { x: -2560, y: -360 }, size: { width: 2560, height: 1380 } }, scaleFactor: 1.5,
+};
+
+for (const minimizeToTray of [true, false]) {
+  const visibility = minimizeToTray ? "hidden" : "minimized";
+  test(`free hotkey restores the ${visibility} overlay on the second monitor without taking focus`, async () => {
+    globalThis.__panelWindow.monitors.push(secondary);
+    Object.assign(native, { x: -800, y: -160, scale: 1.5 });
+    settings.setState({ minimizeToTray });
+    chat.getState().setIsOpen(true);
+    await settle();
+    const position = await mainOverlayPosition();
+
+    await onOverlayHotkey({ state: "Pressed" });
+    await onOverlayHotkey({ state: "Pressed" });
+
+    assert.deepEqual(native.mutations.filter(([kind]) => kind === "visibility"), [["visibility", visibility], ["visibility", "shown"]]);
+    assert.equal(native.foreground, "game");
+    assert.equal(native.visible, true);
+    assert.equal(native.minimized, false);
+    assert.equal(native.width, 780);
+    assert.deepEqual(await mainOverlayPosition(), position);
+  });
+}
+
+test("free hotkey puts an overlay from a disconnected monitor back on a connected screen", async () => {
+  Object.assign(native, { x: -800, y: -160, visible: false });
+  settings.setState({ windowPosition: { x: -800, y: -160 } });
+
+  await onOverlayHotkey({ state: "Pressed" });
+
+  assert.equal(native.visible, true);
+  assert.equal(native.foreground, "game");
+  assert.ok(native.x >= 0 && native.x + native.width <= monitor.workArea.size.width);
+  assert.ok(native.y >= 0 && native.y + native.height <= monitor.workArea.size.height);
+});
+
+test("explicitly reopening the app still focuses the free overlay", async () => {
+  await settings.getState().hideWindow();
+  await settings.getState().showWindow();
+
+  assert.equal(native.visible, true);
+  assert.equal(native.foreground, "overlay");
 });
 test("moving to the left edge can move the pane right without shifting the main overlay", async () => {
   chat.getState().setIsOpen(true); await settle();
@@ -286,10 +346,11 @@ test("settings can mount immediately when another side panel already sized the w
 test("reveal restores attached chat if the native window resets width while showing", async () => {
   chat.getState().setIsOpen(true); await settle();
   await settings.getState().hideWindow();
-  const original = win.show;
-  win.show = async () => {
-    await original();
-    native.width = 380;
+  const original = globalThis.__panelWindow.invokeCommand;
+  globalThis.__panelWindow.invokeCommand = async (command, args) => {
+    const result = await original(command, args);
+    if (command === "set_overlay_window_visibility" && args.visibility === "shown") native.width = 380;
+    return result;
   };
   try {
     await settings.getState().toggleWindow();
@@ -297,7 +358,7 @@ test("reveal restores attached chat if the native window resets width while show
     assert.equal(panel.getState().chatInline, true);
     assert.equal(chat.getState().isOpen, true);
   } finally {
-    win.show = original;
+    globalThis.__panelWindow.invokeCommand = original;
   }
 });
 test("reveal reapplies inline rendering even if its cached layout flag is stale", async () => {

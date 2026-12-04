@@ -675,6 +675,8 @@ pub struct FrequentTeammate {
     pub name: String,
     pub games_together: u32,
     #[serde(default)]
+    pub last_played_at_ms: Option<u64>,
+    #[serde(default)]
     pub top_agents: Vec<FrequentAgentPick>,
 }
 
@@ -689,6 +691,8 @@ pub struct FrequentTeammatesResponse {
     pub matches_scanned: u32,
     #[serde(default)]
     pub from_cache: bool,
+    #[serde(default)]
+    pub cache_for_ms: u64,
     #[serde(default)]
     pub teammates: Vec<FrequentTeammate>,
     /// Selected player's most-played agents in the scanned window (max 3).

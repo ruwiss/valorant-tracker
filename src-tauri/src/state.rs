@@ -1,10 +1,11 @@
-use crate::api::types::PlayerSkinData;
+use crate::api::types::{FrequentTeammatesResponse, PlayerSkinData};
 use crate::recent_form::RecentFormResponse;
 use crate::api::ValorantAPI;
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[derive(Clone)]
 pub struct EncounterPlayer {
@@ -86,7 +87,7 @@ pub struct AppState {
     pub last_match: RwLock<Option<crate::api::types::LastMatch>>,
 
     // On-demand "who do they queue with" scan (player panel).
-    pub frequent_teammates_cache: RwLock<HashMap<String, crate::api::types::FrequentTeammatesResponse>>,
+    pub frequent_teammates_cache: RwLock<HashMap<String, (Instant, FrequentTeammatesResponse)>>,
     pub last_frequent_lookup: RwLock<Option<std::time::Instant>>,
     pub frequent_lookup_busy: AtomicBool,
 

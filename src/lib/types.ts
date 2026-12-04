@@ -52,6 +52,7 @@ export interface FrequentTeammate {
   puuid: string;
   name: string;
   games_together: number;
+  last_played_at_ms?: number | null;
   top_agents?: FrequentAgentPick[];
 }
 
@@ -60,6 +61,7 @@ export interface FrequentTeammatesResponse {
   retry_after_secs?: number;
   matches_scanned?: number;
   from_cache?: boolean;
+  cache_for_ms?: number;
   teammates?: FrequentTeammate[];
   top_agents?: FrequentAgentPick[];
 }

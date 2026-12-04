@@ -3170,19 +3170,24 @@ pub async fn get_frequent_teammates(
     };
     use futures_util::future::join_all;
     use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     const LOOKBACK: u32 = 12;
     const MIN_GAMES: u32 = 2;
-    const MAX_RESULTS: usize = 8;
     const MAX_AGENTS: usize = 3;
     const DETAIL_CONCURRENCY: usize = 2;
     const COOLDOWN_SECS: u64 = 20;
+    const CACHE_TTL: Duration = Duration::from_secs(60);
 
-    fn ok_cached(mut cached: FrequentTeammatesResponse) -> FrequentTeammatesResponse {
-        cached.from_cache = true;
-        cached.status = "ok".into();
-        cached
-    }
+    let cached_response = || {
+        let cache = state.frequent_teammates_cache.read();
+        let (finished_at, response) = cache.get(&puuid)?;
+        let remaining = CACHE_TTL.checked_sub(finished_at.elapsed())?;
+        let mut response = response.clone();
+        response.from_cache = true;
+        response.cache_for_ms = remaining.as_millis() as u64;
+        Some(response)
+    };
 
     if puuid.is_empty() {
         return Ok(FrequentTeammatesResponse {
@@ -3191,8 +3196,8 @@ pub async fn get_frequent_teammates(
         });
     }
 
-    if let Some(cached) = state.frequent_teammates_cache.read().get(&puuid).cloned() {
-        return Ok(ok_cached(cached));
+    if let Some(cached) = cached_response() {
+        return Ok(cached);
     }
 
     if !*state.api.connected.read() {
@@ -3210,17 +3215,6 @@ pub async fn get_frequent_teammates(
         });
     }
 
-    if let Some(last) = *state.last_frequent_lookup.read() {
-        let elapsed = last.elapsed().as_secs();
-        if elapsed < COOLDOWN_SECS {
-            return Ok(FrequentTeammatesResponse {
-                status: "rate_limited".into(),
-                retry_after_secs: (COOLDOWN_SECS - elapsed) as u32,
-                ..Default::default()
-            });
-        }
-    }
-
     if state
         .frequent_lookup_busy
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -3234,35 +3228,49 @@ pub async fn get_frequent_teammates(
     }
 
     // Re-check cache after winning the lock (another click may have finished).
-    if let Some(cached) = state.frequent_teammates_cache.read().get(&puuid).cloned() {
+    if let Some(cached) = cached_response() {
         state.frequent_lookup_busy.store(false, Ordering::SeqCst);
-        return Ok(ok_cached(cached));
+        return Ok(cached);
+    }
+    if let Some(last) = *state.last_frequent_lookup.read() {
+        let elapsed = last.elapsed().as_secs();
+        if elapsed < COOLDOWN_SECS {
+            state.frequent_lookup_busy.store(false, Ordering::SeqCst);
+            return Ok(FrequentTeammatesResponse {
+                status: "rate_limited".into(),
+                retry_after_secs: (COOLDOWN_SECS - elapsed) as u32,
+                ..Default::default()
+            });
+        }
     }
 
     let api = state.api.clone();
     let result = async {
-        let match_ids = api.get_match_history_opt(&puuid, LOOKBACK).await?;
-        if match_ids.is_empty() {
-            return Some((0u32, Vec::new(), Vec::new()));
-        }
-
+        let mut history = api.get_match_history_entries(&puuid, LOOKBACK).await?;
         let mut rosters: Vec<FrequentMatchRoster> = Vec::new();
-        let mut remaining = match_ids.clone();
-        while !remaining.is_empty() {
-            let n = DETAIL_CONCURRENCY.min(remaining.len());
-            let chunk: Vec<String> = remaining.drain(..n).collect();
+        while !history.is_empty() {
+            let n = DETAIL_CONCURRENCY.min(history.len());
+            let chunk: Vec<_> = history.drain(..n).collect();
             let futs: Vec<_> = chunk
-                .iter()
-                .map(|id| {
-                    let mid = id.clone();
+                .into_iter()
+                .map(|entry| {
                     let api = api.clone();
-                    async move { api.get_match_details(&mid).await }
+                    async move {
+                        let details = api.get_match_details(&entry.match_id).await?;
+                        Some((entry, details))
+                    }
                 })
                 .collect();
-            for details in join_all(futs).await {
-                let Some(details) = details else { continue };
-                let Some(players) = details.players else { continue };
-                let roster: FrequentMatchRoster = players
+            for (entry, details) in join_all(futs).await.into_iter().flatten() {
+                let Some(players) = details.players else {
+                    continue;
+                };
+                let started_at_ms = details
+                    .match_info
+                    .and_then(|info| info.game_start_millis)
+                    .filter(|&time| time > 0)
+                    .or_else(|| entry.game_start_time.filter(|&time| time > 0));
+                let players: Vec<_> = players
                     .into_iter()
                     .filter(|p| p.is_observer != Some(true))
                     .map(|p| {
@@ -3282,20 +3290,23 @@ pub async fn get_frequent_teammates(
                         }
                     })
                     .collect();
-                if !roster.is_empty() {
-                    rosters.push(roster);
+                if !players.is_empty() {
+                    rosters.push(FrequentMatchRoster {
+                        started_at_ms,
+                        players,
+                    });
                 }
             }
         }
 
         let scanned = rosters.len() as u32;
-        let tallied = tally_frequent_party_mates(&puuid, &rosters, MIN_GAMES, MAX_RESULTS);
+        let tallied = tally_frequent_party_mates(&puuid, &rosters, MIN_GAMES);
         let subject_agents = tally_top_agents(&puuid, &rosters, MAX_AGENTS);
 
         let missing: Vec<String> = tallied
             .iter()
-            .filter(|(_, name, _)| name.is_empty())
-            .map(|(id, _, _)| id.clone())
+            .filter(|mate| mate.name.is_empty())
+            .map(|mate| mate.puuid.clone())
             .collect();
         let resolved = if missing.is_empty() {
             std::collections::HashMap::new()
@@ -3303,24 +3314,24 @@ pub async fn get_frequent_teammates(
             api.get_player_names(&missing).await
         };
 
-        let groups = crate::party::frequent_party_groups(
-            &puuid, &rosters, &tallied.iter().map(|(id, _, _)| id.clone()).collect::<Vec<_>>(),
-        );
+        let visible: Vec<_> = tallied.iter().map(|mate| mate.puuid.clone()).collect();
+        let groups = crate::party::frequent_party_groups(&puuid, &rosters, &visible);
         let teammates: Vec<FrequentTeammate> = tallied
             .into_iter()
-            .map(|(id, name, games)| FrequentTeammate {
-                party_group: groups.get(&id).copied(),
-                top_agents: tally_top_agents(&id, &rosters, MAX_AGENTS)
+            .map(|mate| FrequentTeammate {
+                party_group: groups.get(&mate.puuid).copied(),
+                top_agents: tally_top_agents(&mate.puuid, &rosters, MAX_AGENTS)
                     .into_iter()
                     .map(|(agent, n)| FrequentAgentPick { agent, games: n })
                     .collect(),
-                name: if name.is_empty() {
-                    resolved.get(&id).cloned().unwrap_or_default()
+                name: if mate.name.is_empty() {
+                    resolved.get(&mate.puuid).cloned().unwrap_or_default()
                 } else {
-                    name
+                    mate.name
                 },
-                puuid: id,
-                games_together: games,
+                puuid: mate.puuid,
+                games_together: mate.games_together,
+                last_played_at_ms: mate.last_played_at_ms,
             })
             .collect();
 
@@ -3333,12 +3344,13 @@ pub async fn get_frequent_teammates(
     }
     .await;
 
-    state.frequent_lookup_busy.store(false, Ordering::SeqCst);
     // Count the cooldown from the end of the burst so the next click
     // cannot overlap the previous 12-detail wave.
-    *state.last_frequent_lookup.write() = Some(std::time::Instant::now());
+    let finished_at = Instant::now();
+    *state.last_frequent_lookup.write() = Some(finished_at);
 
     let Some((scanned, teammates, top_agents)) = result else {
+        state.frequent_lookup_busy.store(false, Ordering::SeqCst);
         tracing::warn!("[frequent] history fetch failed for {}", puuid);
         return Ok(FrequentTeammatesResponse {
             status: "error".into(),
@@ -3352,13 +3364,15 @@ pub async fn get_frequent_teammates(
         retry_after_secs: COOLDOWN_SECS as u32,
         matches_scanned: scanned,
         from_cache: false,
+        cache_for_ms: CACHE_TTL.as_millis() as u64,
         teammates,
         top_agents,
     };
     state
         .frequent_teammates_cache
         .write()
-        .insert(puuid, payload.clone());
+        .insert(puuid, (finished_at, payload.clone()));
+    state.frequent_lookup_busy.store(false, Ordering::SeqCst);
     tracing::info!(
         "[frequent] scanned={} found={}",
         payload.matches_scanned,
@@ -3606,6 +3620,78 @@ pub async fn get_install_count(
 #[tauri::command]
 pub fn minimize_window(window: tauri::Window) -> Result<(), String> {
     window.minimize().map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverlayWindowVisibility {
+    Hidden,
+    Minimized,
+    Shown,
+}
+
+#[tauri::command]
+pub async fn set_overlay_window_visibility(
+    window: tauri::Window,
+    visibility: OverlayWindowVisibility,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, IsWindowVisible, ShowWindow, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNA,
+            SW_SHOWNOACTIVATE,
+        };
+
+        // Tao's ordinary show/restore uses SW_SHOW or SW_RESTORE, which activates the window.
+        // Keep these visibility changes on the same native path so hide/show stays symmetrical.
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let (done, result) = tokio::sync::oneshot::channel();
+        let overlay = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let hwnd = HWND(hwnd as _);
+                let was_minimized = unsafe { IsIconic(hwnd).as_bool() };
+                let action = match visibility {
+                    OverlayWindowVisibility::Hidden => SW_HIDE,
+                    OverlayWindowVisibility::Minimized => SW_SHOWMINNOACTIVE,
+                    OverlayWindowVisibility::Shown if was_minimized => SW_SHOWNOACTIVATE,
+                    OverlayWindowVisibility::Shown => SW_SHOWNA,
+                };
+                // ShowWindow returns the previous visibility. Check the new state separately.
+                let (visible, minimized) = unsafe {
+                    let _ = ShowWindow(hwnd, action);
+                    (IsWindowVisible(hwnd).as_bool(), IsIconic(hwnd).as_bool())
+                };
+                let applied = match visibility {
+                    OverlayWindowVisibility::Hidden => !visible,
+                    OverlayWindowVisibility::Minimized => minimized,
+                    OverlayWindowVisibility::Shown => visible && !minimized,
+                };
+                let outcome = if !applied {
+                    Err("Could not change overlay window visibility".into())
+                } else if was_minimized && !minimized {
+                    // Tao reads the now-restored HWND and clears its cached minimize flag.
+                    overlay.unminimize().map_err(|e| e.to_string())
+                } else {
+                    Ok(())
+                };
+                let _ = done.send(outcome);
+            })
+            .map_err(|e| e.to_string())?;
+        result.await.map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        match visibility {
+            OverlayWindowVisibility::Hidden => window.hide(),
+            OverlayWindowVisibility::Minimized => window.minimize(),
+            OverlayWindowVisibility::Shown => {
+                window.unminimize().and_then(|()| window.show())
+            }
+        }
+        .map_err(|e| e.to_string())
+    }
 }
 
 /// Tell WebView2 whether the overlay is on screen. Hiding/minimizing the

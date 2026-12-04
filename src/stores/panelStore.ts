@@ -140,11 +140,13 @@ function syncLayout(options?: { reposition?: boolean; restore?: boolean }) {
     const inlineChat = useChatStore.getState().isOpen && useSettingsStore.getState().chatSidePanel;
     const pane = inlineChat ? "chat" : hasRenderablePanel(state) ? "side" : "none";
     const win = getCurrentWindow();
+    // Windows reports a sentinel position while minimized. Wait for the restored bounds.
+    if (await win.isMinimized()) return;
     const [size, scale, pos] = await Promise.all([win.innerSize(), win.scaleFactor(), win.outerPosition()]);
     const expectedWidth = BASE_WIDTH + state.expansionWidth;
     // In particular, do not reposition a hidden docked window off its slide path.
     if (!options?.restore && appliedPane === pane && Math.abs(size.width / scale - expectedWidth) < 2) {
-      if (!options?.reposition || !(await win.isVisible()) || await win.isMinimized()) {
+      if (!options?.reposition || !(await win.isVisible())) {
         if (pane === "side" && state.panelType === "settings") {
           usePanelStore.setState({ settingsReady: true });
         }

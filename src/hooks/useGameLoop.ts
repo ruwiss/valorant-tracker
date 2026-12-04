@@ -3,7 +3,7 @@ import { useEffect, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useGameStore } from "../stores/gameStore";
-import { isWindowTransitioning, setWebviewVisible, useSettingsStore } from "../stores/settingsStore";
+import { isWindowTransitioning, useSettingsStore } from "../stores/settingsStore";
 import { usePanelStore } from "../stores/panelStore";
 import { useAssetsStore } from "../stores/assetsStore";
 import { useConstantsStore } from "../stores/constantsStore";
@@ -138,16 +138,7 @@ export function useGameLoop() {
       });
 
     const setupOverlayListener = () =>
-      listen("show-overlay", async () => {
-        await usePanelStore.getState().syncWindowToState();
-        const win = getCurrentWindow();
-        await setWebviewVisible(true);
-        if (!(await win.isVisible())) await win.show();
-        if (await win.isMinimized()) await win.unminimize();
-        await win.setFocus();
-        await usePanelStore.getState().syncWindowToState({ restore: true });
-        useSettingsStore.setState({ isWindowVisible: true });
-      });
+      listen("show-overlay", () => useSettingsStore.getState().showWindow());
 
     const setupVisibilityListener = async () => {
       const win = getCurrentWindow();

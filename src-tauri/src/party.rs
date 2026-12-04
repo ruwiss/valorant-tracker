@@ -175,21 +175,31 @@ pub struct FrequentRosterPlayer {
     pub agent: String,
 }
 
-pub type FrequentMatchRoster = Vec<FrequentRosterPlayer>;
+pub struct FrequentMatchRoster {
+    pub started_at_ms: Option<u64>,
+    pub players: Vec<FrequentRosterPlayer>,
+}
+
+pub struct FrequentPartyMate {
+    pub puuid: String,
+    pub name: String,
+    pub games_together: u32,
+    pub last_played_at_ms: Option<u64>,
+    latest_match_index: usize,
+}
 
 /// Count how often other players shared `target`'s party in the given matches.
-/// Names prefer the most recent non-empty display name.
+/// Match history is newest first, even when a match has no timestamp.
 pub fn tally_frequent_party_mates(
     target: &str,
     matches: &[FrequentMatchRoster],
     min_games: u32,
-    max_results: usize,
-) -> Vec<(String, String, u32)> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    let mut names: HashMap<String, String> = HashMap::new();
+) -> Vec<FrequentPartyMate> {
+    let mut mates = HashMap::new();
 
-    for roster in matches {
+    for (index, roster) in matches.iter().enumerate() {
         let my_party = roster
+            .players
             .iter()
             .find(|p| p.puuid == target)
             .map(|p| p.party_id.as_str())
@@ -197,27 +207,37 @@ pub fn tally_frequent_party_mates(
         let Some(my_party) = my_party else {
             continue;
         };
-        for p in roster {
+        for p in &roster.players {
             if p.puuid == target || p.party_id != my_party {
                 continue;
             }
-            *counts.entry(p.puuid.clone()).or_insert(0) += 1;
-            if !p.name.is_empty() {
-                names.entry(p.puuid.clone()).or_insert_with(|| p.name.clone());
+            let mate = mates
+                .entry(p.puuid.as_str())
+                .or_insert_with(|| FrequentPartyMate {
+                    puuid: p.puuid.clone(),
+                    name: String::new(),
+                    games_together: 0,
+                    last_played_at_ms: roster.started_at_ms,
+                    latest_match_index: index,
+                });
+            mate.games_together += 1;
+            if mate.name.is_empty() && !p.name.is_empty() {
+                mate.name.clone_from(&p.name);
             }
         }
     }
 
-    let mut out: Vec<(String, String, u32)> = counts
-        .into_iter()
-        .filter(|(_, n)| *n >= min_games)
-        .map(|(puuid, n)| {
-            let name = names.get(&puuid).cloned().unwrap_or_default();
-            (puuid, name, n)
-        })
+    let mut out: Vec<_> = mates
+        .into_values()
+        .filter(|mate| mate.games_together >= min_games)
         .collect();
-    out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-    out.truncate(max_results);
+    out.sort_by(|a, b| {
+        a.latest_match_index
+            .cmp(&b.latest_match_index)
+            .then_with(|| b.games_together.cmp(&a.games_together))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.puuid.cmp(&b.puuid))
+    });
     out
 }
 
@@ -231,14 +251,28 @@ pub fn frequent_party_groups(
     let mut groups = HashMap::new();
     let mut next = 1;
     for roster in matches {
-        let Some(subject) = roster.iter().find(|p| p.puuid == target) else { continue };
-        if subject.party_id.is_empty() { continue; }
-        let members: Vec<_> = roster.iter().filter(|p|
-            p.puuid != target && p.party_id == subject.party_id
-                && visible.contains(&p.puuid) && !groups.contains_key(&p.puuid)
-        ).collect();
-        if members.len() < 2 { continue; }
-        for member in members { groups.insert(member.puuid.clone(), next); }
+        let Some(subject) = roster.players.iter().find(|p| p.puuid == target) else {
+            continue;
+        };
+        if subject.party_id.is_empty() {
+            continue;
+        }
+        let members: Vec<_> = roster
+            .players
+            .iter()
+            .filter(|p| {
+                p.puuid != target
+                    && p.party_id == subject.party_id
+                    && visible.contains(&p.puuid)
+                    && !groups.contains_key(&p.puuid)
+            })
+            .collect();
+        if members.len() < 2 {
+            continue;
+        }
+        for member in members {
+            groups.insert(member.puuid.clone(), next);
+        }
         next += 1;
     }
     groups
@@ -252,7 +286,7 @@ pub fn tally_top_agents(
 ) -> Vec<(String, u32)> {
     let mut counts: HashMap<String, u32> = HashMap::new();
     for roster in matches {
-        if let Some(p) = roster.iter().find(|p| p.puuid == puuid) {
+        if let Some(p) = roster.players.iter().find(|p| p.puuid == puuid) {
             if p.agent.is_empty() {
                 continue;
             }
@@ -465,12 +499,35 @@ mod tests {
         }
     }
 
+    fn roster(started_at_ms: Option<u64>, players: Vec<FrequentRosterPlayer>) -> FrequentMatchRoster {
+        FrequentMatchRoster {
+            started_at_ms,
+            players,
+        }
+    }
+
     #[test]
     fn frequent_groups_keep_historical_stacks_separate() {
         let matches = vec![
-            vec![rp("me", "new", "", ""), rp("a", "new", "", ""), rp("b", "new", "", ""), rp("x", "other", "", "")],
-            vec![rp("me", "old", "", ""), rp("b", "old", "", ""), rp("c", "old", "", ""), rp("d", "old", "", "")],
-            vec![rp("me", "", "", ""), rp("x", "", "", "")],
+            roster(
+                None,
+                vec![
+                    rp("me", "new", "", ""),
+                    rp("a", "new", "", ""),
+                    rp("b", "new", "", ""),
+                    rp("x", "other", "", ""),
+                ],
+            ),
+            roster(
+                None,
+                vec![
+                    rp("me", "old", "", ""),
+                    rp("b", "old", "", ""),
+                    rp("c", "old", "", ""),
+                    rp("d", "old", "", ""),
+                ],
+            ),
+            roster(None, vec![rp("me", "", "", ""), rp("x", "", "", "")]),
         ];
         let visible = ["a", "b", "c", "d", "x"].map(String::from);
         let groups = frequent_party_groups("me", &matches, &visible);
@@ -484,47 +541,84 @@ mod tests {
 
     #[test]
     fn tally_counts_same_party_only() {
-        let m1 = vec![
-            rp("me", "p1", "Me#1", "jett"),
-            rp("a", "p1", "A#1", "reyna"),
-            rp("b", "p2", "B#1", "sage"),
-        ];
-        let m2 = vec![
-            rp("me", "p3", "Me#1", "raze"),
-            rp("a", "p3", "A#1", "reyna"),
-            rp("c", "p3", "C#1", "omen"),
-        ];
-        let m3 = vec![
-            rp("me", "p4", "Me#1", "jett"),
-            rp("a", "p4", "A#1", "jett"),
-        ];
-        let out = tally_frequent_party_mates("me", &[m1, m2, m3], 2, 8);
+        let m1 = roster(
+            Some(3000),
+            vec![
+                rp("me", "p1", "Me#1", "jett"),
+                rp("a", "p1", "A#1", "reyna"),
+                rp("b", "p2", "B#1", "sage"),
+            ],
+        );
+        let m2 = roster(
+            Some(2000),
+            vec![
+                rp("me", "p3", "Me#1", "raze"),
+                rp("a", "p3", "A#1", "reyna"),
+                rp("c", "p3", "C#1", "omen"),
+            ],
+        );
+        let m3 = roster(
+            Some(1000),
+            vec![rp("me", "p4", "Me#1", "jett"), rp("a", "p4", "A#1", "jett")],
+        );
+        let out = tally_frequent_party_mates("me", &[m1, m2, m3], 2);
         assert_eq!(out.len(), 1);
-        assert_eq!(out[0].0, "a");
-        assert_eq!(out[0].2, 3);
+        assert_eq!(out[0].puuid, "a");
+        assert_eq!(out[0].games_together, 3);
+        assert_eq!(out[0].last_played_at_ms, Some(3000));
+    }
+
+    #[test]
+    fn tally_keeps_all_repeat_parties_with_the_most_recent_first() {
+        let party = |mates: &[&str], time| {
+            let mut players = vec![rp("me", "group", "", "jett")];
+            players.extend(mates.iter().map(|mate| rp(mate, "group", mate, "sage")));
+            roster(time, players)
+        };
+        let newest = ["i", "j", "k", "l"];
+        let middle = ["e", "f", "g", "h"];
+        let oldest = ["a", "b", "c", "d"];
+        let matches = [
+            party(&newest, None),
+            party(&newest, Some(6000)),
+            party(&middle, Some(5000)),
+            party(&middle, Some(4000)),
+            party(&oldest, Some(3000)),
+            party(&oldest, Some(2000)),
+            party(&oldest, Some(1000)),
+        ];
+        let out = tally_frequent_party_mates("me", &matches, 2);
+        assert_eq!(out.len(), 12);
+        assert_eq!(out[0].puuid, "i");
+        assert_eq!(out[0].games_together, 2);
+        assert_eq!(out[0].last_played_at_ms, None);
+        assert_eq!(out[4].puuid, "e");
+        assert_eq!(out[4].last_played_at_ms, Some(5000));
+        assert_eq!(out[8].puuid, "a");
+        assert_eq!(out[8].games_together, 3);
     }
 
     #[test]
     fn tally_ignores_solo_and_missing_target() {
-        let m1 = vec![
-            rp("me", "solo", "Me#1", "jett"),
-            rp("a", "other", "A#1", "reyna"),
-        ];
-        let m2 = vec![rp("a", "p", "A#1", "reyna")];
-        let out = tally_frequent_party_mates("me", &[m1, m2], 2, 8);
+        let m1 = roster(
+            None,
+            vec![rp("me", "solo", "Me#1", "jett"), rp("a", "other", "A#1", "reyna")],
+        );
+        let m2 = roster(None, vec![rp("a", "p", "A#1", "reyna")]);
+        let out = tally_frequent_party_mates("me", &[m1, m2], 2);
         assert!(out.is_empty());
     }
 
     #[test]
     fn tally_top_agents_caps_at_three() {
         let matches = vec![
-            vec![rp("me", "p", "Me#1", "jett")],
-            vec![rp("me", "p", "Me#1", "jett")],
-            vec![rp("me", "p", "Me#1", "jett")],
-            vec![rp("me", "p", "Me#1", "reyna")],
-            vec![rp("me", "p", "Me#1", "reyna")],
-            vec![rp("me", "p", "Me#1", "sage")],
-            vec![rp("me", "p", "Me#1", "omen")],
+            roster(None, vec![rp("me", "p", "Me#1", "jett")]),
+            roster(None, vec![rp("me", "p", "Me#1", "jett")]),
+            roster(None, vec![rp("me", "p", "Me#1", "jett")]),
+            roster(None, vec![rp("me", "p", "Me#1", "reyna")]),
+            roster(None, vec![rp("me", "p", "Me#1", "reyna")]),
+            roster(None, vec![rp("me", "p", "Me#1", "sage")]),
+            roster(None, vec![rp("me", "p", "Me#1", "omen")]),
         ];
         let out = tally_top_agents("me", &matches, 3);
         assert_eq!(out.len(), 3);

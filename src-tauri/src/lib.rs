@@ -187,6 +187,7 @@ pub fn run() -> RunResult {
             commands::get_license_info,
             commands::reset_license,
             commands::minimize_window,
+            commands::set_overlay_window_visibility,
             commands::close_window,
             commands::set_webview_visible,
             commands::set_always_on_top,
