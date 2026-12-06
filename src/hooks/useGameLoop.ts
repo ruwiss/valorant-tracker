@@ -3,7 +3,7 @@ import { useEffect, useRef } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { useGameStore } from "../stores/gameStore";
-import { isWindowTransitioning, useSettingsStore } from "../stores/settingsStore";
+import { syncOverlayVisibility, useSettingsStore } from "../stores/settingsStore";
 import { usePanelStore } from "../stores/panelStore";
 import { useAssetsStore } from "../stores/assetsStore";
 import { useConstantsStore } from "../stores/constantsStore";
@@ -103,14 +103,12 @@ export function useGameLoop() {
     };
   }, [status, autoPausedNoGame]);
 
-  // The native shortcut registration survives React/module refreshes. Bind it
-  // to the current dispatcher whenever this store instance changes.
   useEffect(() => {
     void registerHotkey();
   }, [registerHotkey]);
 
   useEffect(() => {
-    // 1. One-time setup: assets, constants, window, hotkey, autolock delay.
+    // 1. One-time setup: assets, constants, window, autolock delay.
     // React StrictMode mounts twice in dev — only bootstrap once per page load.
     if (!bootstrapped) {
       bootstrapped = true;
@@ -137,48 +135,31 @@ export function useGameLoop() {
         useGameStore.getState().setGameState(event.payload);
       });
 
-    const setupOverlayListener = () =>
-      listen("show-overlay", () => useSettingsStore.getState().showWindow());
-
     const setupVisibilityListener = async () => {
       const win = getCurrentWindow();
-      const sync = async () => {
-        if (isWindowTransitioning()) return;
-        const visible = await win.isVisible();
-        const minimized = await win.isMinimized();
-        useSettingsStore.setState({ isWindowVisible: visible && !minimized });
-      };
-      const unlistenFocus = await win.onFocusChanged(async ({ payload: focused }) => {
-        if (isWindowTransitioning()) return;
-        if (focused) {
-          if (!useSettingsStore.getState().isWindowVisible) {
-            await usePanelStore.getState().syncWindowToState({ restore: true });
-          }
-          useSettingsStore.setState({ isWindowVisible: true });
-          return;
-        }
-        await sync();
+      let receivedVisibility = false;
+      const unlistenVisibility = await listen<boolean>("overlay-visibility-changed", ({ payload }) => {
+        receivedVisibility = true;
+        void syncOverlayVisibility(payload);
       });
-      const unlistenResize = await win.onResized(sync);
+      const shown = await win.isVisible() && !(await win.isMinimized());
+      if (!receivedVisibility && !shown) void syncOverlayVisibility(false);
       // Remember free-mode drags (debounced; saveCurrentPosition skips docked).
       let moveTimer: number | undefined;
       const unlistenMove = await win.onMoved(() => {
         window.clearTimeout(moveTimer);
-        if (isWindowTransitioning()) return;
         moveTimer = window.setTimeout(() => {
           void (async () => {
-            if (isWindowTransitioning()) return;
-            const win = getCurrentWindow();
-            if (!(await win.isVisible()) || await win.isMinimized()) return;
-            await usePanelStore.getState().syncWindowToState({ reposition: true });
+            if (await win.isVisible() && !(await win.isMinimized())) {
+              await usePanelStore.getState().syncWindowToState({ reposition: true });
+            }
             await useSettingsStore.getState().saveCurrentPosition();
           })().catch(console.error);
         }, 400);
       });
       return () => {
         window.clearTimeout(moveTimer);
-        unlistenFocus();
-        unlistenResize();
+        unlistenVisibility();
         unlistenMove();
       };
     };
@@ -223,9 +204,6 @@ export function useGameLoop() {
     const listeners = createListenerScope();
     void listeners.add(setupConnectionListener()).catch(console.error);
     void listeners.add(setupStateListener()).catch(console.error);
-    void listeners.add(setupOverlayListener()).catch((e) =>
-      console.error("[GameLoop] Failed to setup show-overlay listener:", e)
-    );
     void listeners.add(setupVisibilityListener()).catch((e) =>
       console.error("[GameLoop] Failed to setup visibility listener:", e)
     );

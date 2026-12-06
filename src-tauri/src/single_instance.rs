@@ -7,13 +7,13 @@
 //!    - Exit silently
 //! 3. If mutex acquired (first instance):
 //!    - Start a named pipe server to listen for messages from other instances
-//!    - When a message is received, emit an event to show the overlay
+//!    - When a message is received, show the overlay
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use tracing::{debug, error, info, warn};
 
 const MUTEX_NAME: &str = "ValorantTrackerSingleInstanceMutex_v1";
@@ -288,12 +288,7 @@ pub fn start_pipe_server(app_handle: AppHandle, shutdown_flag: Arc<AtomicBool>) 
                 info!("Received IPC message: {}", message);
 
                 if message.trim() == "SHOW_OVERLAY" {
-                    // Emit event to frontend to show the overlay
-                    if let Err(e) = app_handle.emit("show-overlay", ()) {
-                        error!("Failed to emit show-overlay event: {}", e);
-                    } else {
-                        info!("Emitted show-overlay event to frontend");
-                    }
+                    crate::overlay_window::show_overlay(&app_handle);
                 }
             }
 

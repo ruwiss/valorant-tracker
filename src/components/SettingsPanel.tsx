@@ -328,11 +328,19 @@ export function SettingsPanel() {
   );
 
   const startRecording = useCallback(async () => {
-    await pauseHotkey();
+    if (!(await pauseHotkey())) {
+      setHotkeyError(t("settings.hotkeyFailed"));
+      setTimeout(() => setHotkeyError(null), 2000);
+      return;
+    }
     setRecording(true);
     setRecordingDisplay("");
     setHotkeyError(null);
-  }, [pauseHotkey]);
+  }, [pauseHotkey, t]);
+
+  useEffect(() => () => {
+    void resumeHotkey();
+  }, [resumeHotkey]);
 
   const cancelRecording = useCallback(async () => {
     setRecording(false);

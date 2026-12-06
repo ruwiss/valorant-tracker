@@ -7,6 +7,8 @@ mod translate;
 mod constants;
 mod discord;
 mod logger;
+mod overlay_hotkey;
+mod overlay_window;
 mod presets;
 mod process;
 mod single_instance;
@@ -50,27 +52,6 @@ fn disable_browser_accelerator_keys(webview: &tauri::webview::PlatformWebview) {
             tracing::info!("[WebView] Browser accelerator keys disabled (Ctrl+F / Ctrl+P / …)");
         }
     }
-}
-
-/// Flip the WebView2 controller's visibility. While invisible it stops
-/// painting and throttles timers; the native window hide/minimize alone
-/// leaves it rendering in the background.
-pub fn set_webview_visible(window: &tauri::WebviewWindow, visible: bool) {
-    if let Some(state) = window.try_state::<AppState>() {
-        state
-            .webview_visible
-            .store(visible, std::sync::atomic::Ordering::Relaxed);
-    }
-    #[cfg(windows)]
-    {
-        let _ = window.with_webview(move |webview| unsafe {
-            if let Err(e) = webview.controller().SetIsVisible(visible) {
-                tracing::warn!("[WebView] SetIsVisible({visible}) failed: {e}");
-            }
-        });
-    }
-    #[cfg(not(windows))]
-    let _ = (window, visible);
 }
 
 /// Result of attempting to run the application
@@ -119,7 +100,11 @@ pub fn run() -> RunResult {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(overlay_hotkey::on_shortcut)
+                .build(),
+        )
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -127,6 +112,8 @@ pub fn run() -> RunResult {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
+        .manage(overlay_hotkey::OverlayHotkey::default())
+        .manage(overlay_window::OverlayWindowState::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_app_constants,
             commands::initialize,
@@ -187,9 +174,10 @@ pub fn run() -> RunResult {
             commands::get_license_info,
             commands::reset_license,
             commands::minimize_window,
-            commands::set_overlay_window_visibility,
+            overlay_hotkey::set_overlay_hotkey,
+            overlay_hotkey::set_overlay_hotkey_preferences,
+            overlay_window::hide_overlay,
             commands::close_window,
-            commands::set_webview_visible,
             commands::set_always_on_top,
             commands::focus_window,
             commands::open_log_file,
@@ -279,9 +267,7 @@ pub fn run() -> RunResult {
             // Taskbar minimize/restore (non-tray mode) bypasses the frontend.
             if let tauri::WindowEvent::Resized(_) = event {
                 if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
-                    let minimized = window.is_minimized().unwrap_or(false);
-                    let shown = window.is_visible().unwrap_or(true);
-                    set_webview_visible(&webview, shown && !minimized);
+                    overlay_window::sync_visibility(&webview);
                 }
             }
         })

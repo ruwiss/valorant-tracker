@@ -1,10 +1,7 @@
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
-import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
-import { getCurrentWindow, PhysicalPosition } from "@tauri-apps/api/window";
-import { availableMonitors } from "@tauri-apps/api/window";
+import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
 import { invokeCommand } from "../utils/ipc";
-import { onOverlayHotkey as onHotkey, setOverlayHotkeyAction } from "../lib/overlayHotkey";
 import { BASE_WIDTH } from "../lib/windowLayout";
 import { usePanelStore, mainOverlayPosition, positionMainOverlay } from "./panelStore";
 
@@ -84,14 +81,12 @@ interface SettingsStore extends SettingsState {
   setHotkey: (key: string) => Promise<boolean>;
   setWindowPosition: (pos: WindowPosition) => void;
   registerHotkey: () => Promise<void>;
-  pauseHotkey: () => Promise<void>;
+  pauseHotkey: () => Promise<boolean>;
   resumeHotkey: () => Promise<void>;
   restoreWindowPosition: () => Promise<void>;
   saveCurrentPosition: () => Promise<void>;
   hideWindow: () => Promise<void>;
-  showWindow: () => Promise<void>;
   isWindowVisible: boolean;
-  toggleWindow: () => Promise<void>;
   contactInfo: ContactInfo | null;
   fetchContactInfo: () => Promise<void>;
   setWindowStyle: (style: WindowStyle) => Promise<void>;
@@ -125,156 +120,58 @@ export interface ContactInfo {
   email?: { address: string; url: string; icon: string };
 }
 
-let isToggling = false;
+let hotkeyQueue = Promise.resolve();
 
-/** Focus/move events from our own slide must not reposition the window. */
-export function isWindowTransitioning() {
-  return isToggling;
+function queueHotkeyChange<T>(change: () => Promise<T>) {
+  const result = hotkeyQueue.then(change);
+  hotkeyQueue = result.then(() => {}, () => {});
+  return result;
 }
 
-// Re-entrancy guard for hotkey (re)registration (StrictMode double-invoke safe).
-let isRegisteringHotkey = false;
-
-// Helper to position window off-screen before showing (ALWAYS LEFT)
-async function positionOffScreen(win: any) {
+async function applyHotkey(key: string | null) {
   try {
-    const monitors = await availableMonitors();
-    if (monitors.length === 0) return;
-    const monitor = monitors[0]; // Assuming primary monitor
-    const winSize = await win.outerSize();
-    const screenHeight = monitor.size.height;
-
-    const y = monitor.position.y + Math.round((screenHeight - winSize.height) / 2);
-    const x = monitor.workArea.position.x - winSize.width; // Just outside left edge
-
-    await win.setPosition(new PhysicalPosition(x, y));
-  } catch (e) {
-    console.error("Error positioning off-screen:", e);
+    await invokeCommand("set_overlay_hotkey", { key }, { suppressErrorToast: true });
+    return true;
+  } catch {
+    return false;
   }
 }
 
-// Helper for slide animation (ALWAYS LEFT)
-async function slideWindow(win: any, direction: "in" | "out") {
+function syncHotkeyPreferences({ windowStyle, minimizeToTray }: SettingsState) {
+  return invokeCommand("set_overlay_hotkey_preferences", {
+    minimizeToTray,
+    focusOnShow: windowStyle === "docked",
+  }, { suppressErrorToast: true }).catch(() => {});
+}
+
+async function isPositionOnScreen({ x, y }: WindowPosition) {
+  // Negative coordinates are valid on monitors left/above the primary.
+  const monitors = await availableMonitors();
+  return monitors.length === 0 || monitors.some(({ workArea, scaleFactor }) => (
+    x + BASE_WIDTH * scaleFactor > workArea.position.x
+    && x < workArea.position.x + workArea.size.width
+    && y + 800 * scaleFactor > workArea.position.y
+    && y < workArea.position.y + workArea.size.height
+  ));
+}
+
+export async function syncOverlayVisibility(visible: boolean) {
+  useSettingsStore.setState({ isWindowVisible: visible });
+  if (!visible) return;
+
   try {
-    const monitors = await availableMonitors();
-    if (monitors.length === 0) return;
-    const monitor = monitors[0]; // Assuming primary monitor
-    const winSize = await win.outerSize();
-    const screenHeight = monitor.size.height;
-
-    const y = monitor.position.y + Math.round((screenHeight - winSize.height) / 2);
-    
-    // Left side logic
-    const dockedX = monitor.workArea.position.x;
-    const offScreenX = dockedX - winSize.width;
-    
-    let startX: number;
-    let endX: number;
-
-    if (direction === "in") {
-      startX = offScreenX;
-      endX = dockedX;
-    } else {
-      startX = dockedX;
-      endX = offScreenX;
+    if (useSettingsStore.getState().windowStyle === "free") {
+      const onScreen = await isPositionOnScreen(await mainOverlayPosition());
+      if (!useSettingsStore.getState().isWindowVisible) return;
+      if (!onScreen) {
+        await getCurrentWindow().center();
+        useSettingsStore.setState({ windowPosition: null });
+      }
     }
-
-    // Animation parameters
-    const duration = 300; // ms
-    const steps = 15;
-    const stepTime = duration / steps;
-    
-    // Cubic ease-in-out
-    const ease = (t: number) => t < .5 ? 4 * t * t * t : (t - 1) * (2 * t - 2) * (2 * t - 2) + 1;
-
-    for (let i = 0; i <= steps; i++) {
-      const t = i / steps;
-      const easedT = ease(t);
-      const currentX = Math.round(startX + (endX - startX) * easedT);
-      
-      await win.setPosition(new PhysicalPosition(currentX, y));
-      await new Promise(r => setTimeout(r, stepTime));
-    }
-  } catch (e) {
-    console.error("Slide animation failed:", e);
-  }
-}
-
-async function isOverlayShown(win: Awaited<ReturnType<typeof getCurrentWindow>>): Promise<boolean> {
-  const visible = await win.isVisible();
-  if (!visible) return false;
-  return !(await win.isMinimized());
-}
-
-/**
- * Hiding/minimizing the native window leaves WebView2 painting in the
- * background (and stealing GPU time from the game). Tell it explicitly.
- */
-export async function setWebviewVisible(visible: boolean) {
-  await invokeCommand("set_webview_visible", { visible }, { suppressErrorToast: true }).catch(() => {});
-}
-
-async function concealWindow(
-  win: Awaited<ReturnType<typeof getCurrentWindow>>,
-  { windowStyle, minimizeToTray }: { windowStyle: WindowStyle; minimizeToTray: boolean },
-) {
-  if (minimizeToTray && windowStyle === "docked") {
-    await slideWindow(win, "out");
-  }
-  await setOverlayWindowVisibility(minimizeToTray ? "hidden" : "minimized");
-  await setWebviewVisible(false);
-}
-
-async function setOverlayWindowVisibility(visibility: "hidden" | "minimized" | "shown") {
-  await invokeCommand("set_overlay_window_visibility", { visibility }, { suppressErrorToast: true });
-}
-
-async function revealWindow(
-  win: Awaited<ReturnType<typeof getCurrentWindow>>,
-  { windowStyle, restoreWindowPosition }: SettingsStore,
-  shown: boolean,
-  explicitLaunch: boolean,
-) {
-  const panels = usePanelStore.getState();
-  const minimized = await win.isMinimized();
-  const animate = windowStyle === "docked" && !minimized && !explicitLaunch;
-
-  // A minimized Windows window reports off-screen bounds. Lay it out after restoring it.
-  if (!minimized) {
-    if (!shown && windowStyle === "free") await restoreWindowPosition();
-    await panels.syncWindowToState();
-  }
-  if (animate) await positionOffScreen(win);
-  if (!shown) await setOverlayWindowVisibility("shown");
-  await setWebviewVisible(true);
-  if (animate) await slideWindow(win, "in");
-
-  // A free-mode hotkey reveal should leave the current foreground app focused.
-  if (explicitLaunch || windowStyle === "docked") await win.setFocus();
-  await panels.syncWindowToState({ restore: true });
-}
-
-async function changeWindowVisibility(action: "hide" | "show" | "toggle") {
-  if (isToggling) return;
-  isToggling = true;
-  try {
-    const settings = useSettingsStore.getState();
-    const win = getCurrentWindow();
-    const shown = await isOverlayShown(win);
-    if (action === "hide" || (action === "toggle" && shown)) {
-      await settings.saveCurrentPosition();
-      await concealWindow(win, settings);
-      useSettingsStore.setState({ isWindowVisible: false });
-      // Keep a real player/settings/shop pane; only drop a hollow expanded frame.
-      await usePanelStore.getState().syncWindowToState();
-    } else {
-      await revealWindow(win, settings, shown, action === "show");
-      useSettingsStore.setState({ isWindowVisible: true });
-    }
+    // Restoring a minimized window can reset its native width.
+    await usePanelStore.getState().syncWindowToState({ restore: true });
   } catch (error) {
-    console.error(`Failed to ${action} overlay window:`, error);
-  } finally {
-    isToggling = false;
+    console.error("Failed to restore overlay layout:", error);
   }
 }
 
@@ -340,6 +237,7 @@ export const useSettingsStore = create<SettingsStore>()(
 
       setMinimizeToTray: (enabled: boolean) => {
         set({ minimizeToTray: enabled });
+        void syncHotkeyPreferences(get());
       },
 
       fetchContactInfo: async () => {
@@ -354,84 +252,42 @@ export const useSettingsStore = create<SettingsStore>()(
         }
       },
 
-      setHotkey: async (newKey: string) => {
-        const currentKey = get().hotkey;
-
-        // If same key, just resume
-        if (newKey === currentKey) {
-          await get().resumeHotkey();
-          return true;
-        }
-
-        try {
-          // Unregister old hotkey first
-          try {
-            await unregister(currentKey);
-          } catch {}
-
-          // Register new hotkey
-          await register(newKey, onHotkey);
+      setHotkey: (newKey) => queueHotkeyChange(async () => {
+        if (await applyHotkey(newKey)) {
           set({ hotkey: newKey, isHotkeyPaused: false });
           return true;
-        } catch (error) {
-          console.error("Failed to register hotkey:", error);
-          // Restore old hotkey
-          try {
-            await register(currentKey, onHotkey);
-          } catch {}
-          set({ isHotkeyPaused: false });
-          return false;
         }
-      },
+        const { hotkey, isHotkeyPaused } = get();
+        if (isHotkeyPaused && newKey !== hotkey && await applyHotkey(hotkey)) {
+          set({ isHotkeyPaused: false });
+        }
+        return false;
+      }),
 
       setWindowPosition: (pos: WindowPosition) => {
         set({ windowPosition: pos });
       },
 
-      registerHotkey: async () => {
-        // Guard against concurrent calls (e.g. React StrictMode double-invokes
-        // the effect in dev): without it, both calls unregister, find nothing,
-        // then both register -> "HotKey already registered".
-        if (isRegisteringHotkey) return;
-        isRegisteringHotkey = true;
-        try {
-          const { hotkey } = get();
-          // Always try to unregister first to clear any stale state
-          await unregister(hotkey).catch(() => {});
-          await register(hotkey, onHotkey);
-        } catch (error) {
-          console.error("Failed to register hotkey:", error);
-        } finally {
-          isRegisteringHotkey = false;
-        }
-      },
+      registerHotkey: () => queueHotkeyChange(async () => {
+        await syncHotkeyPreferences(get());
+        if (!get().isHotkeyPaused) await applyHotkey(get().hotkey);
+      }),
 
-      pauseHotkey: async () => {
-        const { hotkey, isHotkeyPaused } = get();
-        if (isHotkeyPaused) return;
-
-        try {
-          await unregister(hotkey);
+      pauseHotkey: () => queueHotkeyChange(async () => {
+        if (get().isHotkeyPaused) return true;
+        const paused = await applyHotkey(null);
+        if (paused) {
           set({ isHotkeyPaused: true });
-        } catch (error) {
-          console.error("Failed to pause hotkey:", error);
         }
-      },
+        return paused;
+      }),
 
-      resumeHotkey: async () => {
+      resumeHotkey: () => queueHotkeyChange(async () => {
         const { hotkey, isHotkeyPaused } = get();
-        if (!isHotkeyPaused) return;
-
-        try {
-          // Always try to unregister first
-          await unregister(hotkey).catch(() => {});
-
-          await register(hotkey, onHotkey);
+        if (isHotkeyPaused && await applyHotkey(hotkey)) {
           set({ isHotkeyPaused: false });
-        } catch (error) {
-          console.error("Failed to resume hotkey:", error);
         }
-      },
+      }),
 
       restoreWindowPosition: async () => {
         const { windowPosition, windowStyle } = get();
@@ -446,17 +302,7 @@ export const useSettingsStore = create<SettingsStore>()(
           try {
             const win = getCurrentWindow();
 
-            // Negative coordinates are valid on monitors left/above the primary.
-            // Only reset when the main overlay misses every connected work area.
-            const monitors = await availableMonitors();
-            const onScreen = monitors.some((monitor) => {
-              const { position, size } = monitor.workArea;
-              return windowPosition.x + BASE_WIDTH * monitor.scaleFactor > position.x
-                && windowPosition.x < position.x + size.width
-                && windowPosition.y + 800 * monitor.scaleFactor > position.y
-                && windowPosition.y < position.y + size.height;
-            });
-            if (monitors.length > 0 && !onScreen) {
+            if (!(await isPositionOnScreen(windowPosition))) {
               await win.center();
               set({ windowPosition: null });
               return;
@@ -475,7 +321,6 @@ export const useSettingsStore = create<SettingsStore>()(
 
         try {
           const win = getCurrentWindow();
-          if (!(await win.isVisible())) return;
           const isMaximized = await win.isMaximized();
           const isMinimized = await win.isMinimized();
 
@@ -492,12 +337,17 @@ export const useSettingsStore = create<SettingsStore>()(
         }
       },
 
-      hideWindow: () => changeWindowVisibility("hide"),
-      showWindow: () => changeWindowVisibility("show"),
-      toggleWindow: () => changeWindowVisibility("toggle"),
+      hideWindow: async () => {
+        await get().saveCurrentPosition();
+        const { minimizeToTray, windowStyle } = get();
+        await invokeCommand("hide_overlay", { minimizeToTray, docked: windowStyle === "docked" }, {
+          suppressErrorToast: true,
+        }).catch(() => {});
+      },
 
       setWindowStyle: async (style: WindowStyle) => {
         set({ windowStyle: style });
+        void syncHotkeyPreferences(get());
         if (style === "docked") {
           await get().dockWindow();
         }
@@ -576,7 +426,3 @@ export const useSettingsStore = create<SettingsStore>()(
     }
   )
 );
-
-// Updating the store updates the action used by an already registered native
-// callback too. It must never keep a previous panel/chat store alive after HMR.
-setOverlayHotkeyAction(() => useSettingsStore.getState().toggleWindow());
