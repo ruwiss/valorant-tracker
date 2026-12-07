@@ -7,6 +7,7 @@ import { usePanelStore } from "../stores/panelStore";
 import { useAssetsStore } from "../stores/assetsStore";
 import { useI18n, SKIN_API_LOCALES, getLocalizedRank } from "../lib/i18n";
 import type { FrequentAgentPick, FrequentTeammate, FrequentTeammatesResponse } from "../lib/types";
+import { resolveWeaponSkin, type SkinInfo, type WeaponSkin } from "../lib/weaponSkins";
 import { WEAPON_NAMES, PARTY_COLORS, AGENT_COLORS, RANK_TIERS, AUTHOR_PUUID, AUTHOR_NAME_CLASS } from "../lib/constants";
 import { CachedImage } from "./CachedImage";
 import { AuthorCrown } from "./AuthorCrown";
@@ -106,13 +107,6 @@ const langDisplayName = (code: string, uiLocale: string): string => {
 	}
 };
 
-interface WeaponSkin {
-	weapon_id: string;
-	skin_id: string;
-	skin_level_id?: string | null;
-	chroma_id: string | null;
-	buddy_id: string | null;
-}
 interface EquippedExpression {
 	socket_id: string;
 	asset_id: string;
@@ -122,11 +116,6 @@ interface PlayerSkinData {
 	puuid: string;
 	skins: WeaponSkin[];
 	expressions?: EquippedExpression[];
-}
-interface SkinInfo {
-	name: string;
-	icon: string;
-	upgradeLevel?: { current: number; total: number };
 }
 interface BuddyInfo {
 	name: string;
@@ -426,19 +415,18 @@ export function PlayerPanel() {
 			if (!skinMetaCache.has(apiLocale))
 				skinMetaCache.set(apiLocale, new Map());
 			const localeCache = skinMetaCache.get(apiLocale)!;
-			const uncachedIds = data.skins
-				.flatMap((s) => [s.chroma_id || s.skin_id, s.skin_level_id || s.skin_id])
-				.filter((id) => !localeCache.has(id.toLowerCase()));
+			const skinIds = new Set(data.skins
+				.flatMap((skin) => [skin.skin_id, skin.skin_level_id, skin.chroma_id])
+				.filter((id): id is string => !!id)
+				.map((id) => id.toLowerCase()));
+			const uncachedIds = [...skinIds].filter((id) => !localeCache.has(id));
 			if (uncachedIds.length > 0)
 				await fetchSkinMeta(uncachedIds, apiLocale, localeCache);
 			const meta = new Map<string, SkinInfo>();
-			data.skins.forEach((s) => {
-				for (const rawId of [s.chroma_id || s.skin_id, s.skin_level_id || s.skin_id]) {
-					const id = rawId.toLowerCase();
-					const c = localeCache.get(id);
-					if (c) meta.set(id, c);
-				}
-			});
+			for (const id of skinIds) {
+				const info = localeCache.get(id);
+				if (info) meta.set(id, info);
+			}
 			setSkinMeta(meta);
 
 			// Buddy meta cache
@@ -493,8 +481,10 @@ export function PlayerPanel() {
 			);
 			if (!res.ok) return;
 			const json = await res.json();
-			const wanted = new Set(skinIds.map((id) => id.toLowerCase()));
+			const wanted = new Set(skinIds);
 			for (const skin of json.data || []) {
+				const skinId = skin.uuid?.toLowerCase();
+				if (!skinId) continue;
 				const relatedIds = [
 					skin.uuid,
 					...(skin.chromas || []).map((chroma: { uuid?: string }) => chroma.uuid),
@@ -511,15 +501,15 @@ export function PlayerPanel() {
 					skin.levels?.[0]?.displayIcon ||
 					"";
 
-				if (skin.uuid) {
-					cache.set(skin.uuid.toLowerCase(), {
-						name: skin.displayName || "Unknown",
-						icon: fallbackIcon,
-					});
-				}
+				cache.set(skinId, {
+					skinId,
+					name: skin.displayName || "Unknown",
+					icon: fallbackIcon,
+				});
 				for (const chroma of skin.chromas || []) {
 					if (!chroma.uuid) continue;
 					cache.set(chroma.uuid.toLowerCase(), {
+						skinId,
 						name: chroma.displayName || skin.displayName || "Unknown",
 						icon:
 							chroma.displayIcon ||
@@ -530,6 +520,7 @@ export function PlayerPanel() {
 				for (const [index, level] of (skin.levels || []).entries()) {
 					if (!level.uuid) continue;
 					cache.set(level.uuid.toLowerCase(), {
+						skinId,
 						name: skin.displayName || "Unknown",
 						icon: level.displayIcon || fallbackIcon,
 						upgradeLevel: skin.levels.length > 1
@@ -1155,35 +1146,6 @@ export function PlayerPanel() {
 		skins.map((s) => [s.weapon_id.toLowerCase(), s]),
 	);
 
-	const getWeaponIcon = (skin: WeaponSkin): string => {
-		const id = (skin.chroma_id || skin.skin_id).toLowerCase();
-		const meta = skinMeta.get(id);
-		// Use skin icon if available, otherwise fallback to weapon default icon
-		if (meta?.icon) return meta.icon;
-		return weaponIcons.get(skin.weapon_id.toLowerCase())?.displayIcon || "";
-	};
-
-	const handleWeaponHover = (skin: WeaponSkin | null) => {
-		if (!skin) {
-			setHoveredWeapon(null);
-			return;
-		}
-		const id = (skin.chroma_id || skin.skin_id).toLowerCase();
-		const meta = skinMeta.get(id);
-		const weaponType = WEAPON_NAMES[skin.weapon_id.toLowerCase()] || "?";
-		const icon = getWeaponIcon(skin);
-		const buddy = skin.buddy_id
-			? buddyMeta.get(skin.buddy_id.toLowerCase())
-			: undefined;
-		setHoveredWeapon({
-			name: meta?.name || weaponType,
-			icon,
-			weaponType,
-			buddy,
-			upgradeLevel: skinMeta.get((skin.skin_level_id || skin.skin_id).toLowerCase())?.upgradeLevel,
-		});
-	};
-
 	const handleExpressionHover = (expr: EquippedExpression | null) => {
 		if (!expr) {
 			setHoveredWeapon(null);
@@ -1221,24 +1183,18 @@ export function PlayerPanel() {
 		const skin = skinsByWeaponId.get(weaponId.toLowerCase());
 		// Don't return null here - we want to render the weapon even if no skin data
 
-		const id = (skin?.chroma_id || skin?.skin_id || "").toLowerCase();
-		const meta = id ? skinMeta.get(id) : undefined;
+		const meta = skin ? resolveWeaponSkin(skin, skinMeta) : undefined;
 		const weaponName = WEAPON_NAMES[weaponId.toLowerCase()] || "?";
 
-		// Get icon: skin icon -> weapon default icon
-		const icon = skin
-			? getWeaponIcon(skin)
-			: weaponIcons.get(weaponId.toLowerCase())?.displayIcon || "";
-		const hasBuddy =
-			skin?.buddy_id && buddyMeta.has(skin.buddy_id.toLowerCase());
-
-		// Mock skin object for hover handler if real skin is missing
-		const hoverSkin = skin || {
-			weapon_id: weaponId,
-			skin_id: "",
-			chroma_id: null,
-			buddy_id: null,
-		};
+		const icon = meta?.icon || weaponIcons.get(weaponId.toLowerCase())?.displayIcon || "";
+		const buddy = skin?.buddy_id ? buddyMeta.get(skin.buddy_id.toLowerCase()) : undefined;
+		const showWeaponDetails = () => setHoveredWeapon({
+			name: meta?.name || weaponName,
+			icon,
+			weaponType: weaponName,
+			buddy,
+			upgradeLevel: meta?.upgradeLevel,
+		});
 
 		if (isPrimary) {
 			// Large card for primary weapons (Vandal, Phantom, Operator)
@@ -1246,7 +1202,7 @@ export function PlayerPanel() {
 				<div
 					key={weaponId}
 					className="group relative bg-linear-to-br from-card/80 to-card/40 rounded-lg p-2 cursor-pointer border border-border/20 hover:border-accent-cyan/40 transition-all duration-200 hover:scale-[1.02]"
-					onMouseEnter={() => handleWeaponHover(hoverSkin)}
+					onMouseEnter={showWeaponDetails}
 				>
 					{/* Weapon type badge */}
 					<div className="absolute top-1.5 left-2 z-10">
@@ -1256,7 +1212,7 @@ export function PlayerPanel() {
 					</div>
 
 					{/* Buddy indicator */}
-					{hasBuddy && (
+					{buddy && (
 						<div className="absolute top-1.5 right-2 z-10">
 							<div className="w-2 h-2 rounded-full bg-accent-gold/80 shadow-[0_0_6px_rgba(236,178,46,0.6)]" />
 						</div>
@@ -1276,7 +1232,7 @@ export function PlayerPanel() {
 					{/* Skin name */}
 					<div className="mt-1.5 text-center">
 						<div className="text-[9px] text-primary/90 font-medium truncate px-1">
-							{skin ? meta?.name || "Standard" : "Standard"}
+							{meta?.name || "Standard"}
 						</div>
 					</div>
 				</div>
@@ -1288,7 +1244,7 @@ export function PlayerPanel() {
 			<div
 				key={weaponId}
 				className="group flex items-center gap-2 p-1.5 rounded-md cursor-pointer hover:bg-card/60 transition-all"
-				onMouseEnter={() => handleWeaponHover(hoverSkin)}
+				onMouseEnter={showWeaponDetails}
 			>
 				<div className="w-12 h-7 flex items-center justify-center shrink-0">
 					{icon && (
@@ -1304,10 +1260,10 @@ export function PlayerPanel() {
 						{weaponName}
 					</div>
 					<div className="text-[9px] text-primary/80 truncate">
-						{skin ? meta?.name || "Standard" : "Standard"}
+						{meta?.name || "Standard"}
 					</div>
 				</div>
-				{hasBuddy && (
+				{buddy && (
 					<div className="w-1.5 h-1.5 rounded-full bg-accent-gold/60 shrink-0" />
 				)}
 			</div>

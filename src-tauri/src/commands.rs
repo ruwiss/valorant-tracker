@@ -2117,6 +2117,7 @@ fn get_agent_name(agent_id: &str) -> String {
 
 const SPRAY_ITEM_TYPE_ID: &str = "d5f120f8-ff8c-4aac-92ea-f2b5acbe9475";
 const CHROMA_ITEM_TYPE_ID: &str = "3ad1b2b2-acdb-4524-852f-954a76ddae0a";
+const SKIN_ITEM_TYPE_ID: &str = "bcef87d6-209b-46c6-8b19-fbe40bd95abc";
 const SKIN_LEVEL_ITEM_TYPE_ID: &str = "e7c63390-eda7-46e0-bb7a-a6abdacd2433";
 const BUDDY_ITEM_TYPE_ID: &str = "dd3bf334-87f3-40bd-b043-682a57a8dc3a";
 
@@ -2124,32 +2125,62 @@ fn parse_weapon_skins(items: std::collections::HashMap<String, LoadoutItem>) -> 
     let mut skins = Vec::new();
     for (weapon_id, item) in items {
         let mut chroma_id = None;
+        let mut skin_id = None;
         let mut skin_level_id = None;
         let mut buddy_id = None;
 
         if let Some(sockets) = &item.sockets {
             for (_socket_id, socket_item) in sockets {
-                if socket_item.item.type_id == SKIN_LEVEL_ITEM_TYPE_ID {
-                    skin_level_id = Some(socket_item.item.id.clone());
-                }
-                if socket_item.item.type_id == CHROMA_ITEM_TYPE_ID {
-                    chroma_id = Some(socket_item.item.id.clone());
-                }
-                if socket_item.item.type_id == BUDDY_ITEM_TYPE_ID {
-                    buddy_id = Some(socket_item.item.id.clone());
+                let item = &socket_item.item;
+                match item.type_id.to_ascii_lowercase().as_str() {
+                    SKIN_ITEM_TYPE_ID => skin_id = Some(item.id.clone()),
+                    SKIN_LEVEL_ITEM_TYPE_ID => skin_level_id = Some(item.id.clone()),
+                    CHROMA_ITEM_TYPE_ID => chroma_id = Some(item.id.clone()),
+                    BUDDY_ITEM_TYPE_ID => buddy_id = Some(item.id.clone()),
+                    _ => {}
                 }
             }
         }
 
+        // The outer item usually identifies the weapon itself.
+        let skin_id =
+            skin_id.or_else(|| (!item.id.eq_ignore_ascii_case(&weapon_id)).then_some(item.id));
         skins.push(WeaponSkin {
             weapon_id,
-            skin_id: item.id,
+            skin_id,
             skin_level_id,
             chroma_id,
             buddy_id,
         });
     }
     skins
+}
+
+#[cfg(test)]
+mod weapon_loadout_tests {
+    use super::{parse_weapon_skins, CHROMA_ITEM_TYPE_ID, SKIN_ITEM_TYPE_ID, SKIN_LEVEL_ITEM_TYPE_ID};
+
+    #[test]
+    fn reads_base_skin_separately_from_the_weapon_and_chroma() {
+        let items = serde_json::from_value(serde_json::json!({
+            "vandal": {
+                "ID": "vandal",
+                "TypeID": "weapon",
+                "Sockets": {
+                    "skin": {"ID": "skin", "Item": {"ID": "standard", "TypeID": SKIN_ITEM_TYPE_ID}},
+                    "level": {"ID": "level", "Item": {"ID": "standard-level", "TypeID": SKIN_LEVEL_ITEM_TYPE_ID}},
+                    "chroma": {"ID": "chroma", "Item": {"ID": "gaia-chroma", "TypeID": CHROMA_ITEM_TYPE_ID}}
+                }
+            }
+        }))
+        .unwrap();
+        let skins = parse_weapon_skins(items);
+
+        assert_eq!(skins[0].weapon_id, "vandal");
+        assert_eq!(skins[0].skin_id.as_deref(), Some("standard"));
+        assert_eq!(skins[0].skin_level_id.as_deref(), Some("standard-level"));
+        assert_eq!(skins[0].chroma_id.as_deref(), Some("gaia-chroma"));
+    }
 }
 
 fn is_empty_expression_id(id: &str) -> bool {

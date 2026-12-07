@@ -853,7 +853,7 @@ pub struct EquippedExpression {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WeaponSkin {
     pub weapon_id: String,
-    pub skin_id: String,
+    pub skin_id: Option<String>,
     /// Equipped upgrade level, which can be lower than the highest owned level.
     pub skin_level_id: Option<String>,
     pub chroma_id: Option<String>,
