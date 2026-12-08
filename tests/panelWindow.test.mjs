@@ -67,6 +67,8 @@ export const currentMonitor = async () => globalThis.__panelWindow.monitor;
 export const availableMonitors = async () => globalThis.__panelWindow.monitors;
 export const monitorFromPoint = async (x, y) => globalThis.__panelWindow.monitors.find(({ position, size }) =>
   x >= position.x && x < position.x + size.width && y >= position.y && y < position.y + size.height);
+export const primaryMonitor = async () => globalThis.__panelWindow.primary ?? globalThis.__panelWindow.monitors[0];
+export const cursorPosition = async () => globalThis.__panelWindow.cursor ?? { x: 0, y: 0 };
 `;
 const mocks = {
   "@tauri-apps/api/window": windowModule,
@@ -102,6 +104,8 @@ beforeEach(async () => {
   Object.assign(native, { x: 1540, y: 100, width: 380, scale: 1, visible: true, minimized: false, mutations: [], sizeGate: null, hotkey: null });
   monitor.position.x = 0; monitor.workArea.position.x = 0;
   globalThis.__panelWindow.monitors = [monitor];
+  globalThis.__panelWindow.primary = null;
+  globalThis.__panelWindow.cursor = null;
   settings.setState({ chatSidePanel: true, windowStyle: "free", minimizeToTray: true, windowPosition: null,
     isWindowVisible: true, hotkey: "F2", isHotkeyPaused: false });
 });
@@ -407,4 +411,21 @@ test("closing settings during shortcut recording restores the current native sho
     ["hotkey", "F2"], ["hotkey", null], ["hotkey", "F2"],
   ]);
   assert.equal(settings.getState().isHotkeyPaused, false);
+});
+
+test("docking uses the cursor's monitor, then the primary, not the first listed monitor", async () => {
+  const secondary = { position: { x: 1920, y: 0 }, size: { width: 2560, height: 1440 },
+    workArea: { position: { x: 1920, y: 0 }, size: { width: 2560, height: 1400 } }, scaleFactor: 1 };
+  // The OS can list the secondary screen first.
+  globalThis.__panelWindow.monitors = [secondary, monitor];
+  globalThis.__panelWindow.cursor = { x: 500, y: 500 };
+  settings.setState({ windowStyle: "docked" });
+  await settings.getState().dockWindow();
+  assert.equal((await mainOverlayPosition()).x, 0);
+
+  globalThis.__panelWindow.cursor = { x: -5000, y: -5000 };
+  globalThis.__panelWindow.primary = monitor;
+  native.x = 2000;
+  await settings.getState().dockWindow();
+  assert.equal((await mainOverlayPosition()).x, 0);
 });

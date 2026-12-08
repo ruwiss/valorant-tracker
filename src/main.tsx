@@ -12,6 +12,8 @@ import "./index.css";
 import { initConsoleOverride } from "./utils/consoleOverride";
 // Registers window.__dumpSettings() in dev for inspecting captured game settings.
 import "./utils/playerSettings";
+// Registers window.__overlaySlide for the native docked show/hide animation.
+import "./lib/overlaySlide";
 
 import { ErrorBoundary } from "./components/ErrorBoundary";
 

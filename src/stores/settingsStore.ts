@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
-import { availableMonitors, getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  availableMonitors, cursorPosition, getCurrentWindow, monitorFromPoint, primaryMonitor,
+} from "@tauri-apps/api/window";
 import { invokeCommand } from "../utils/ipc";
 import { BASE_WIDTH } from "../lib/windowLayout";
 import { usePanelStore, mainOverlayPosition, positionMainOverlay } from "./panelStore";
@@ -153,6 +155,16 @@ async function isPositionOnScreen({ x, y }: WindowPosition) {
     && y + 800 * scaleFactor > workArea.position.y
     && y < workArea.position.y + workArea.size.height
   ));
+}
+
+// availableMonitors() order is not guaranteed, so [0] can be a secondary screen.
+// Dock to the screen the user is on, then the OS primary monitor.
+async function activeMonitor() {
+  const cursor = await cursorPosition().catch(() => null);
+  return (cursor && await monitorFromPoint(cursor.x, cursor.y).catch(() => null))
+    ?? await primaryMonitor().catch(() => null)
+    ?? (await availableMonitors())[0]
+    ?? null;
 }
 
 export async function syncOverlayVisibility(visible: boolean) {
@@ -356,11 +368,8 @@ export const useSettingsStore = create<SettingsStore>()(
       dockWindow: async () => {
         try {
           const win = getCurrentWindow();
-          const monitors = await availableMonitors();
-          if (monitors.length === 0) return;
-
-          // Use primary monitor (first one)
-          const monitor = monitors[0];
+          const monitor = await activeMonitor();
+          if (!monitor) return;
           const screenHeight = monitor.size.height;
 
           // Get window size

@@ -542,8 +542,8 @@ grant execute on function public.upsert_user(text, text, text, uuid, timestamptz
 grant execute on function public.upsert_session(uuid, uuid, timestamptz, timestamptz, text) to anon, authenticated;
 
 -- ------------------------------------------------------------
--- Lobi eşleşmesi: overlay'de görülen puuid'lerden hangileri overlay
--- kullanıyor (maksimum 20 id, sadece kesişim döner).
+-- Lobi eşleşmesi: overlay'de görülen puuid'lerden hangileri son
+-- 7 gün içinde overlay kullanmış (maksimum 20 id, sadece kesişim).
 -- ------------------------------------------------------------
 
 create or replace function public.match_overlay_users(ids text[])
@@ -563,6 +563,7 @@ begin
     where u.puuid in (
       select public.tl_puuid(x) from unnest(ids) as t(x)
     )
+      and u.last_seen >= now() - interval '7 days'
   );
 end;
 $$;

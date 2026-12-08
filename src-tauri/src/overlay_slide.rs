@@ -1,10 +1,15 @@
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tauri::{Manager, WebviewWindow};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowPlacement, GetWindowRect, IsIconic, SetWindowPlacement, SetWindowPos, SWP_NOACTIVATE,
     SWP_NOSIZE, SWP_NOZORDER, SW_SHOWMINNOACTIVE, WINDOWPLACEMENT,
@@ -14,24 +19,51 @@ use super::{apply_visibility, is_shown, sync_visibility, OverlayWindowState, Vis
 
 const DURATION: Duration = Duration::from_millis(200);
 const FRAME: Duration = Duration::from_millis(8);
+/// Content slides are drawn by the WebView. Keep the window up a little longer
+/// so its last presented frame is the empty one, which is what shows on reopen.
+const CONTENT_SETTLE: Duration = Duration::from_millis(80);
 
 #[derive(Default)]
-pub(super) struct Motion(Mutex<Option<Transition>>);
+pub(super) struct Motion {
+    active: Mutex<Option<Transition>>,
+    /// The page content is parked outside the window after a content slide-out.
+    content_hidden: AtomicBool,
+}
 
 impl Motion {
     pub(super) fn target_shown(&self) -> Option<bool> {
-        self.0.lock().as_ref().map(|motion| motion.target_shown)
+        self.active.lock().as_ref().map(|motion| motion.target_shown)
     }
 
     pub(super) fn cancel(&self, window: &WebviewWindow) {
-        let motion = self.0.lock().take();
+        let motion = self.active.lock().take();
+        let mut reset_content = self.content_hidden.swap(false, Ordering::Relaxed);
         if let Some(motion) = motion {
-            if let Err(error) =
+            if motion.slide.content {
+                reset_content = true;
+            } else if let Err(error) =
                 hwnd(window).and_then(|hwnd| motion.slide.restore(hwnd).map_err(|e| e.to_string()))
             {
                 tracing::warn!("Could not restore the docked overlay position: {error}");
             }
         }
+        if reset_content {
+            slide_content(window, None);
+        }
+    }
+}
+
+/// Drive the page-side slide in `src/lib/overlaySlide.ts`. `None` snaps it back in place.
+fn slide_content(window: &WebviewWindow, target_shown: Option<bool>) {
+    let script = match target_shown {
+        Some(shown) => format!(
+            "window.__overlaySlide?.slide({shown}, {})",
+            DURATION.as_millis()
+        ),
+        None => "window.__overlaySlide?.reset()".to_owned(),
+    };
+    if let Err(error) = window.eval(script) {
+        tracing::warn!("Could not slide the docked overlay content: {error}");
     }
 }
 
@@ -41,30 +73,40 @@ struct Transition {
     from: f64,
     progress: f64,
     started: Instant,
+    duration: Duration,
 }
 
 impl Transition {
     fn new(slide: Arc<Slide>, target_shown: bool, started: Instant) -> Self {
         let progress = if target_shown { 0.0 } else { 1.0 };
+        let duration = if slide.content {
+            DURATION + CONTENT_SETTLE
+        } else {
+            DURATION
+        };
         Self {
             slide,
             target_shown,
             from: progress,
             progress,
             started,
+            duration,
         }
     }
 
-    fn retarget(&mut self, target_shown: bool, now: Instant) {
-        if self.target_shown != target_shown {
-            self.target_shown = target_shown;
-            self.from = self.progress;
-            self.started = now;
+    /// Returns whether the destination changed.
+    fn retarget(&mut self, target_shown: bool, now: Instant) -> bool {
+        if self.target_shown == target_shown {
+            return false;
         }
+        self.target_shown = target_shown;
+        self.from = self.progress;
+        self.started = now;
+        true
     }
 
     fn advance(&mut self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.started).as_secs_f64() / DURATION.as_secs_f64();
+        let elapsed = now.duration_since(self.started).as_secs_f64() / self.duration.as_secs_f64();
         self.progress = if self.target_shown {
             (self.from + elapsed).min(1.0)
         } else {
@@ -81,6 +123,9 @@ impl Transition {
 struct Slide {
     bounds: RECT,
     normal_position: RECT,
+    /// Another monitor sits left of the dock edge. Moving the window would draw
+    /// it there, so the window stays put and the page slides inside it instead.
+    content: bool,
 }
 
 impl Slide {
@@ -90,6 +135,7 @@ impl Slide {
         Ok(Self {
             bounds,
             normal_position: placement(hwnd)?.rcNormalPosition,
+            content: has_monitor_left_of(hwnd, &bounds),
         })
     }
 
@@ -111,6 +157,26 @@ impl Slide {
             move_window(hwnd, self.bounds.left, self.bounds.top)
         }
     }
+}
+
+fn has_monitor_left_of(hwnd: HWND, bounds: &RECT) -> bool {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return false;
+    }
+    let edge = info.rcMonitor.left;
+    let top = bounds.top.max(info.rcMonitor.top);
+    let bottom = bounds.bottom.min(info.rcMonitor.bottom);
+    // Sample along the window height: neighbors can be shorter or offset vertically.
+    (0..=4).any(|step| {
+        let y = top + (bottom - top) * step / 4;
+        let point = POINT { x: edge - 1, y };
+        !unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.is_invalid()
+    })
 }
 
 fn hwnd(window: &WebviewWindow) -> Result<HWND, String> {
@@ -144,8 +210,14 @@ pub(super) fn animate(window: &WebviewWindow, target_shown: bool) -> Result<(), 
     let overlay = window.state::<OverlayWindowState>();
     let shown = is_shown(window).map_err(|e| e.to_string())?;
     if shown {
-        if let Some(motion) = overlay.motion.0.lock().as_mut() {
-            motion.retarget(target_shown, Instant::now());
+        let retargeted = overlay.motion.active.lock().as_mut().map(|motion| {
+            let changed = motion.retarget(target_shown, Instant::now());
+            changed && motion.slide.content
+        });
+        if let Some(content_changed) = retargeted {
+            if content_changed {
+                slide_content(window, Some(target_shown));
+            }
             return Ok(());
         }
     } else {
@@ -157,18 +229,24 @@ pub(super) fn animate(window: &WebviewWindow, target_shown: bool) -> Result<(), 
 
     let hwnd = hwnd(window)?;
     let slide = Arc::new(Slide::new(hwnd).map_err(|e| e.to_string())?);
-    *overlay.motion.0.lock() = Some(Transition::new(slide.clone(), target_shown, Instant::now()));
+    *overlay.motion.active.lock() = Some(Transition::new(slide.clone(), target_shown, Instant::now()));
+    if slide.content {
+        // Queued before the window shows, so the page starts from outside its left edge.
+        slide_content(window, Some(target_shown));
+    }
     if target_shown {
-        let staged = slide
-            .move_at(hwnd, 0.0)
-            .map_err(|e| e.to_string())
-            .and_then(|()| apply_visibility(window, Visibility::Shown));
+        let staged = if slide.content {
+            Ok(())
+        } else {
+            slide.move_at(hwnd, 0.0).map_err(|e| e.to_string())
+        }
+        .and_then(|()| apply_visibility(window, Visibility::Shown));
         if let Err(error) = staged {
             overlay.motion.cancel(window);
             return Err(error);
         }
         sync_visibility(window);
-        if let Some(motion) = overlay.motion.0.lock().as_mut() {
+        if let Some(motion) = overlay.motion.active.lock().as_mut() {
             motion.started = Instant::now();
         }
     }
@@ -199,7 +277,7 @@ pub(super) fn animate(window: &WebviewWindow, target_shown: bool) -> Result<(), 
 fn draw_frame(window: &WebviewWindow, slide: &Arc<Slide>) -> bool {
     let overlay = window.state::<OverlayWindowState>();
     let (target_shown, progress, finished) = {
-        let mut motion = overlay.motion.0.lock();
+        let mut motion = overlay.motion.active.lock();
         let Some(motion) = motion
             .as_mut()
             .filter(|active| Arc::ptr_eq(&active.slide, slide))
@@ -211,7 +289,10 @@ fn draw_frame(window: &WebviewWindow, slide: &Arc<Slide>) -> bool {
     };
 
     let shown = is_shown(window).unwrap_or(false);
-    if shown {
+    if shown && slide.content && !finished {
+        return true;
+    }
+    if shown && !slide.content {
         match hwnd(window).and_then(|hwnd| slide.move_at(hwnd, progress).map_err(|e| e.to_string()))
         {
             Ok(()) if !finished => return true,
@@ -225,7 +306,14 @@ fn draw_frame(window: &WebviewWindow, slide: &Arc<Slide>) -> bool {
             tracing::warn!("Could not hide the docked overlay: {error}");
         }
     }
-    overlay.motion.cancel(window);
+    if shown && slide.content && !target_shown {
+        // Leave the page outside the window: the next slide-in starts from there,
+        // and reopening never flashes the old frame.
+        overlay.motion.active.lock().take();
+        overlay.motion.content_hidden.store(true, Ordering::Relaxed);
+    } else {
+        overlay.motion.cancel(window);
+    }
     sync_visibility(window);
     if shown && target_shown {
         if let Err(error) = window.set_focus() {
@@ -272,7 +360,10 @@ mod tests {
             )
             .expect("create native window")
         });
-        let slide = Arc::new(Slide::new(window.0).expect("read native bounds"));
+        let mut slide = Slide::new(window.0).expect("read native bounds");
+        // Exercise the native move regardless of the test machine's monitors.
+        slide.content = false;
+        let slide = Arc::new(slide);
         let x = || {
             let mut bounds = RECT::default();
             unsafe { GetWindowRect(window.0, &mut bounds).expect("read frame position") };
@@ -308,7 +399,8 @@ mod tests {
         assert!(!unsafe { IsWindowVisible(window.0).as_bool() });
         assert_eq!(x(), docked_x);
 
-        let reopened = Slide::new(window.0).unwrap();
+        let mut reopened = Slide::new(window.0).unwrap();
+        reopened.content = false;
         reopened.move_at(window.0, 0.0).unwrap();
         assert_eq!(x(), docked_x - 400);
         reopened.move_at(window.0, 1.0).unwrap();
@@ -324,5 +416,23 @@ mod tests {
         assert!(closing.advance(keypress + DURATION / 2));
         reopened.move_at(window.0, closing.progress).unwrap();
         assert_eq!(x(), docked_x);
+    }
+
+    #[test]
+    fn content_slide_outlasts_the_page_transition_before_hiding() {
+        let slide = Arc::new(Slide {
+            bounds: RECT::default(),
+            normal_position: RECT::default(),
+            content: true,
+        });
+        let started = Instant::now();
+        let mut closing = Transition::new(slide, false, started);
+        // The page transition is over, but its last frame may not be on screen yet.
+        assert!(!closing.advance(started + DURATION));
+        assert!(closing.advance(started + DURATION + CONTENT_SETTLE));
+
+        let mut opening = Transition::new(closing.slide.clone(), true, started);
+        assert!(!opening.retarget(true, started));
+        assert!(opening.retarget(false, started));
     }
 }
