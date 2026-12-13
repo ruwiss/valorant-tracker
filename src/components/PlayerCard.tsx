@@ -43,6 +43,32 @@ export function PlayerCard({ player, slotIndex = 1 }: Props) {
   const agentLabel = player.agent
     ? player.agent.charAt(0).toUpperCase() + player.agent.slice(1)
     : null;
+  const agentLongLevel = player.agent_long_level ?? 0;
+  const agentActLevel = player.agent_level ?? 0;
+  const agentBadgeLevel = agentLongLevel > 0 ? agentLongLevel : agentActLevel;
+  const agentTitle = (() => {
+    if (!agentLabel) return undefined;
+    if (agentLongLevel > 0 && agentActLevel > 0) {
+      return t("player.agentLevelWithAct", {
+        agent: agentLabel,
+        long: agentLongLevel,
+        short: agentActLevel,
+      });
+    }
+    if (agentLongLevel > 0) {
+      return t("player.agentLevelTooltip", {
+        agent: agentLabel,
+        level: agentLongLevel,
+      });
+    }
+    if (agentActLevel > 0) {
+      return t("player.agentLevelActOnly", {
+        agent: agentLabel,
+        short: agentActLevel,
+      });
+    }
+    return agentLabel;
+  })();
 
   const statusColor = player.locked ? "bg-success" : player.agent ? "bg-warning" : "bg-dim";
   const stats = getStats(player.puuid);
@@ -179,18 +205,33 @@ export function PlayerCard({ player, slotIndex = 1 }: Props) {
       {/* Agent name lives in the tooltip; the icon carries it visually. */}
       <div
         className="relative z-10 w-7 h-7 flex items-center justify-center ml-1 mr-1.5"
-        title={agentLabel ?? undefined}
+        title={agentTitle}
       >
         {agentIcon ? (
-          <CachedImage
-            src={agentIcon}
-            alt={player.agent}
-            className="w-6 h-6 rounded-full object-cover"
-            style={{
-              boxShadow: `0 0 8px ${agentColor}40`,
-              border: `1.5px solid ${agentColor}60`,
-            }}
-          />
+          <>
+            <CachedImage
+              src={agentIcon}
+              alt={player.agent}
+              className="w-6 h-6 rounded-full object-cover"
+              style={{
+                boxShadow: `0 0 8px ${agentColor}40`,
+                border: `1.5px solid ${agentColor}60`,
+              }}
+            />
+            {agentBadgeLevel > 0 && (
+              <span
+                className={`pointer-events-none absolute -bottom-0.5 -right-0.5 min-w-[14px] h-[13px] px-0.5 rounded-full bg-[#0d1117]/95 border text-[8px] font-bold tabular-nums leading-none flex items-center justify-center shadow-[0_1px_3px_rgba(0,0,0,0.9)] ${
+                  agentBadgeLevel >= 20
+                    ? "text-accent-gold border-accent-gold/60"
+                    : agentBadgeLevel >= 10
+                      ? "text-accent-cyan border-accent-cyan/60"
+                      : "text-primary/90 border-white/25"
+                }`}
+              >
+                {agentBadgeLevel}
+              </span>
+            )}
+          </>
         ) : (
           <div className={`w-2 h-2 rounded-full ${statusColor}`} />
         )}

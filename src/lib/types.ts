@@ -40,6 +40,20 @@ export interface PlayerData {
   name_from_history?: boolean;
   /** Finished matches shared with this player. Live roster excludes the current match. */
   times_seen?: number;
+  /** Selected agent's current Act mastery level (ShortLevel), when known. */
+  agent_level?: number | null;
+  /** Selected agent's persistent Lifetime mastery level (LongLevel), when known. */
+  agent_long_level?: number | null;
+}
+
+export interface AgentMasteryEntry {
+  agent: string;
+  /** Current Act level (`ShortLevel`). */
+  short_level: number;
+  /** Previous Act level (`PreviousShortLevel`). */
+  previous_short_level: number;
+  /** Persistent Lifetime level (`LongLevel`). */
+  long_level: number;
 }
 
 export interface FrequentAgentPick {
@@ -100,6 +114,8 @@ export interface LastMatchPlayer {
   name_from_history?: boolean;
   /** Finished matches shared with this player, including this recap once it has been counted. */
   times_seen?: number;
+  /** Played agent's persistent Lifetime mastery level (LongLevel) from match-details. */
+  agent_long_level?: number | null;
 }
 
 export interface LastMatch {

@@ -5,6 +5,7 @@ import { useChatStore } from "../stores/chatStore";
 import { useGameStore } from "../stores/gameStore";
 import { usePanelStore } from "../stores/panelStore";
 import { useAssetsStore } from "../stores/assetsStore";
+import { useAgentMasteryStore } from "../stores/agentMasteryStore";
 import { useI18n, SKIN_API_LOCALES, getLocalizedRank } from "../lib/i18n";
 import type { FrequentAgentPick, FrequentTeammate, FrequentTeammatesResponse } from "../lib/types";
 import { resolveWeaponSkin, type SkinInfo, type WeaponSkin } from "../lib/weaponSkins";
@@ -258,6 +259,11 @@ export function PlayerPanel() {
 	const [detectedLang, setDetectedLang] = useState<string | null>(null);
 	const [isTranslating, setIsTranslating] = useState(false);
 	const [peakRank, setPeakRank] = useState<PeakRankData | null>(null);
+	const [masteryExpanded, setMasteryExpanded] = useState(false);
+	const fetchMastery = useAgentMasteryStore((s) => s.fetchMastery);
+	const playerMastery = useAgentMasteryStore((s) =>
+		selectedPlayer?.puuid ? s.getMastery(selectedPlayer.puuid) : null,
+	);
 	const fetchedRef = useRef<string | null>(null);
 	const [regulars, setRegulars] = useState<FrequentTeammate[]>([]);
 	const [regularsScanned, setRegularsScanned] = useState(0);
@@ -292,6 +298,7 @@ export function PlayerPanel() {
 		setDetectedLang(null);
 		setIsTranslating(false);
 		setPeakRank(null);
+		setMasteryExpanded(false);
 		setRegulars([]);
 		setRegularsScanned(0);
 		setRegularsError(null);
@@ -309,8 +316,9 @@ export function PlayerPanel() {
 			})
 				.then(setPeakRank)
 				.catch(console.error);
+			void fetchMastery(selectedPlayer.puuid);
 		}
-	}, [selectedPlayer?.puuid]);
+	}, [selectedPlayer?.puuid, fetchMastery]);
 	useEffect(() => {
 		const id = selectedPlayer?.puuid ?? "";
 		const load = () => {
@@ -894,6 +902,8 @@ export function PlayerPanel() {
 					</button>
 				)}
 
+				{fromFriends && renderAgentMastery()}
+
 				{regularsLoading && (
 					<div className="flex items-center justify-center py-8">
 						<div className="w-5 h-5 border-2 border-accent-cyan border-t-transparent rounded-full animate-spin" />
@@ -1063,6 +1073,90 @@ export function PlayerPanel() {
 		);
 	};
 
+	const renderAgentMastery = () => {
+		if (!playerMastery || playerMastery.length === 0) return null;
+		const visible = masteryExpanded ? playerMastery : playerMastery.slice(0, 3);
+		const extra = playerMastery.length - 3;
+		return (
+			<div className="rounded-md bg-card/40 px-1.5 py-1.5">
+				<div className="mb-1 flex items-center justify-between px-0.5">
+					<span className="text-[9px] font-bold uppercase tracking-wider text-secondary">
+						{t("player.agentMastery")}
+					</span>
+					{extra > 0 && (
+						<button
+							type="button"
+							onClick={() => setMasteryExpanded((v) => !v)}
+							className="text-[9px] font-semibold uppercase tracking-wide text-dim hover:text-accent-cyan transition-colors cursor-pointer"
+						>
+							{masteryExpanded
+								? t("player.agentMasteryLess")
+								: t("player.agentMasteryMore", { n: extra })}
+						</button>
+					)}
+				</div>
+				<div className="grid grid-cols-3 gap-1.5">
+					{visible.map((entry) => {
+						const icon = getAgentIcon(entry.agent);
+						const color = AGENT_COLORS[entry.agent.toLowerCase()] || "#768079";
+						const label =
+							entry.agent.charAt(0).toUpperCase() + entry.agent.slice(1);
+						const primaryLevel = entry.long_level > 0 ? entry.long_level : entry.short_level;
+						const tooltip =
+							entry.long_level > 0 && entry.short_level > 0
+								? t("player.agentLevelWithAct", {
+										agent: label,
+										long: entry.long_level,
+										short: entry.short_level,
+									})
+								: entry.long_level > 0
+									? t("player.agentLevelTooltip", {
+											agent: label,
+											level: entry.long_level,
+										})
+									: t("player.agentLevelActOnly", {
+											agent: label,
+											short: entry.short_level,
+										});
+						const levelClass =
+							primaryLevel >= 20
+								? "text-accent-gold"
+								: primaryLevel >= 10
+									? "text-accent-cyan"
+									: "text-dim";
+						return (
+							<div
+								key={entry.agent}
+								className="flex min-w-0 items-center gap-1.5 rounded-md bg-black/25 px-1 py-1"
+								title={tooltip}
+							>
+								{icon ? (
+									<CachedImage
+										src={icon}
+										alt={label}
+										silent
+										className="h-6 w-6 shrink-0 rounded-full object-cover"
+										style={{ border: `1.5px solid ${color}80` }}
+									/>
+								) : (
+									<div className="h-6 w-6 shrink-0 rounded-full bg-card" />
+								)}
+								<div className="min-w-0">
+									<div className="truncate text-[9px] font-semibold text-primary">
+										{label}
+									</div>
+									<div className={`text-[9px] font-bold tabular-nums ${levelClass}`}>
+										{t("player.agentLevelShort", { n: primaryLevel })}
+									</div>
+								</div>
+							</div>
+						);
+					})}
+				</div>
+			</div>
+		);
+	};
+
 	const renderRegularsEntry = () => {
 		const cached = !!(selectedPlayer && getCachedRegulars(selectedPlayer.puuid));
 		const coolingDown = cooldownLeft > 0 && !cached;
@@ -1126,6 +1220,39 @@ export function PlayerPanel() {
 		: null;
 	const agentColor =
 		AGENT_COLORS[selectedPlayer.agent?.toLowerCase()] || "#768079";
+	const selectedMastery = selectedPlayer.agent
+		? playerMastery?.find(
+				(e) => e.agent.toLowerCase() === selectedPlayer.agent.toLowerCase(),
+			)
+		: undefined;
+	const selectedAgentLong =
+		selectedPlayer.agent_long_level || selectedMastery?.long_level || 0;
+	const selectedAgentAct =
+		selectedPlayer.agent_level || selectedMastery?.short_level || 0;
+	const selectedAgentBadge =
+		selectedAgentLong > 0 ? selectedAgentLong : selectedAgentAct;
+	const selectedAgentLabel = selectedPlayer.agent
+		? selectedPlayer.agent.charAt(0).toUpperCase() + selectedPlayer.agent.slice(1)
+		: "";
+	const selectedAgentTitle = selectedAgentLabel
+		? selectedAgentLong > 0 && selectedAgentAct > 0
+			? t("player.agentLevelWithAct", {
+					agent: selectedAgentLabel,
+					long: selectedAgentLong,
+					short: selectedAgentAct,
+				})
+			: selectedAgentLong > 0
+				? t("player.agentLevelTooltip", {
+						agent: selectedAgentLabel,
+						level: selectedAgentLong,
+					})
+				: selectedAgentAct > 0
+					? t("player.agentLevelActOnly", {
+							agent: selectedAgentLabel,
+							short: selectedAgentAct,
+						})
+					: selectedAgentLabel
+		: undefined;
 
 	const [, rankColor] = RANK_TIERS[selectedPlayer.rank_tier] || ["", "#768079"];
 	const rankName = getLocalizedRank(selectedPlayer.rank_tier, locale);
@@ -1421,15 +1548,30 @@ export function PlayerPanel() {
 				<div className="relative z-10 p-2.5">
 					<div className="flex items-center gap-2.5">
 						{agentIcon ? (
-							<img
-								src={agentIcon}
-								alt=""
-								className="w-10 h-10 rounded-full object-cover shrink-0"
-								style={{
-									boxShadow: `0 0 12px ${agentColor}40`,
-									border: `2px solid ${agentColor}`,
-								}}
-							/>
+							<div className="relative shrink-0" title={selectedAgentTitle}>
+								<img
+									src={agentIcon}
+									alt=""
+									className="w-10 h-10 rounded-full object-cover"
+									style={{
+										boxShadow: `0 0 12px ${agentColor}40`,
+										border: `2px solid ${agentColor}`,
+									}}
+								/>
+								{selectedAgentBadge > 0 && (
+									<span
+										className={`pointer-events-none absolute -bottom-0.5 -right-0.5 min-w-[18px] h-[16px] px-1 rounded-full bg-[#0d1117]/95 border text-[9px] font-bold tabular-nums leading-none flex items-center justify-center shadow-[0_1px_4px_rgba(0,0,0,0.9)] ${
+											selectedAgentBadge >= 20
+												? "text-accent-gold border-accent-gold/60"
+												: selectedAgentBadge >= 10
+													? "text-accent-cyan border-accent-cyan/60"
+													: "text-primary border-white/30"
+										}`}
+									>
+										{selectedAgentBadge}
+									</span>
+								)}
+							</div>
 						) : (
 							<div className="w-10 h-10 rounded-full bg-card border border-border shrink-0" />
 						)}
@@ -1615,7 +1757,10 @@ export function PlayerPanel() {
 					renderRegularsView()
 				) : (
 					<>
-						<div className="px-2 pt-2">{renderRegularsEntry()}</div>
+						<div className="px-2 pt-2 space-y-2">
+							{renderRegularsEntry()}
+							{renderAgentMastery()}
+						</div>
 
 						{loading && (
 							<div className="flex items-center justify-center py-8">

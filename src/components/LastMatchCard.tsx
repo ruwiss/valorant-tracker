@@ -73,6 +73,15 @@ function LastMatchPlayerRow({
   const rankColor = RANK_TIERS[player.rank_tier]?.[1] || "#768079";
   const rankName = getLocalizedRank(player.rank_tier, locale);
   const agentIcon = player.agent ? getAgentIcon(player.agent) : null;
+  const agentLabel = player.agent
+    ? player.agent.charAt(0).toUpperCase() + player.agent.slice(1)
+    : "";
+  const agentLongLevel = player.agent_long_level ?? 0;
+  const agentTitle = agentLabel
+    ? agentLongLevel > 0
+      ? t("player.agentLevelTooltip", { agent: agentLabel, level: agentLongLevel })
+      : agentLabel
+    : undefined;
   const partyIndex =
     player.party.startsWith("Grup-") || player.party.startsWith("Group-")
       ? parseInt(player.party.split("-")[1], 10) - 1
@@ -138,6 +147,7 @@ function LastMatchPlayerRow({
         player_card_id: player.player_card_id,
         name_from_history: fromHistory,
         times_seen: player.times_seen,
+        agent_long_level: player.agent_long_level,
       },
       "roster",
       { focusNote: true },
@@ -159,6 +169,7 @@ function LastMatchPlayerRow({
       player_card_id: player.player_card_id,
       name_from_history: fromHistory,
       times_seen: player.times_seen,
+      agent_long_level: player.agent_long_level,
     });
   };
 
@@ -182,14 +193,33 @@ function LastMatchPlayerRow({
           {slotIndex}
         </span>
       )}
-      <div className="shrink-0 flex items-center justify-center" style={{ width: 20 }}>
+      <div
+        className="relative shrink-0 flex items-center justify-center"
+        style={{ width: 20 }}
+        title={agentTitle}
+      >
         {agentIcon ? (
-          <CachedImage
-            src={agentIcon}
-            alt={player.agent}
-            className="rounded-full object-cover opacity-90"
-            style={{ width: 18, height: 18, border: `1px solid ${agentColor}40` }}
-          />
+          <>
+            <CachedImage
+              src={agentIcon}
+              alt={player.agent}
+              className="rounded-full object-cover opacity-90"
+              style={{ width: 18, height: 18, border: `1px solid ${agentColor}40` }}
+            />
+            {agentLongLevel > 0 && (
+              <span
+                className={`pointer-events-none absolute -bottom-1 -right-1 min-w-[12px] h-[11px] px-0.5 rounded-full bg-[#0d1117]/95 border text-[7px] font-bold tabular-nums leading-none flex items-center justify-center ${
+                  agentLongLevel >= 20
+                    ? "text-accent-gold border-accent-gold/60"
+                    : agentLongLevel >= 10
+                      ? "text-accent-cyan border-accent-cyan/60"
+                      : "text-primary/85 border-white/25"
+                }`}
+              >
+                {agentLongLevel}
+              </span>
+            )}
+          </>
         ) : (
           <div className="w-1.5 h-1.5 rounded-full bg-dim" />
         )}

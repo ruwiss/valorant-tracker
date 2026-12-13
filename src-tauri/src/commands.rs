@@ -1186,6 +1186,13 @@ pub async fn get_game_state_internal(state: &AppState) -> Result<GameState, Stri
                         let (display_name, name_from_history) =
                             crate::seen_names::resolve_hidden(&p.subject, &player_name, &agent_name);
 
+                        let (agent_level, agent_long_level) = resolve_player_agent_levels(
+                            state,
+                            &p.subject,
+                            &agent_name,
+                            p.bonsai_bloomline.as_ref(),
+                        );
+
                         allies.push(PlayerData {
                             puuid: p.subject.clone(),
                             name: display_name,
@@ -1208,12 +1215,15 @@ pub async fn get_game_state_internal(state: &AppState) -> Result<GameState, Stri
                             } else {
                                 crate::seen_names::encounter_count(&p.subject)
                             },
+                            agent_level,
+                            agent_long_level,
                         });
                     }
 
                     // Fill zero ranks via cache + MMR (CompetitiveTier can be 0 in
                     // unrated / when Riot blanks match payloads).
                     enrich_missing_ranks(&state, api, &match_id, &mut allies).await;
+                    queue_mastery_enrichment(&state, api, &match_id, &puuids);
 
                     // Reset idle/menus counters and update last known state on successful pregame
                     *state.consecutive_idle_count.write() = 0;
@@ -1408,6 +1418,13 @@ pub async fn get_game_state_internal(state: &AppState) -> Result<GameState, Stri
                         let (display_name, name_from_history) =
                             crate::seen_names::resolve_hidden(&p.subject, &player_name, &agent_name);
 
+                        let (agent_level, agent_long_level) = resolve_player_agent_levels(
+                            state,
+                            &p.subject,
+                            &agent_name,
+                            p.bonsai_bloomline.as_ref(),
+                        );
+
                         let player = PlayerData {
                             puuid: p.subject.clone(),
                             name: display_name,
@@ -1428,6 +1445,8 @@ pub async fn get_game_state_internal(state: &AppState) -> Result<GameState, Stri
                             } else {
                                 crate::seen_names::encounter_count(&p.subject)
                             },
+                            agent_level,
+                            agent_long_level,
                         };
 
                         if p.team_id == my_team {
@@ -1449,6 +1468,7 @@ pub async fn get_game_state_internal(state: &AppState) -> Result<GameState, Stri
                         &mut enemies,
                     )
                     .await;
+                    queue_mastery_enrichment(&state, api, &match_id, &puuids);
 
                     // Reset idle/menus counters and update last known state on successful ingame
                     *state.consecutive_idle_count.write() = 0;
@@ -1801,6 +1821,13 @@ async fn build_range_game_state(
         let (display_name, name_from_history) =
             crate::seen_names::resolve_hidden(&p.subject, &player_name, &agent_name);
 
+        let (agent_level, agent_long_level) = resolve_player_agent_levels(
+            state,
+            &p.subject,
+            &agent_name,
+            p.bonsai_bloomline.as_ref(),
+        );
+
         allies.push(PlayerData {
             puuid: p.subject.clone(),
             name: display_name,
@@ -1821,6 +1848,8 @@ async fn build_range_game_state(
             } else {
                 crate::seen_names::encounter_count(&p.subject)
             },
+            agent_level,
+            agent_long_level,
         });
     }
 
@@ -1843,6 +1872,8 @@ async fn build_range_game_state(
             player_card_id: None,
             name_from_history: false,
             times_seen: 0,
+            agent_level: None,
+            agent_long_level: None,
         });
     }
 
@@ -3139,6 +3170,167 @@ pub async fn get_recent_form(
         .write()
         .insert(puuid, response.clone());
     Ok(response)
+}
+
+/// Agent mastery cache TTL (15 minutes). Levels only change after a finished match.
+const MASTERY_CACHE_TTL_SECS: u64 = 15 * 60;
+const MASTERY_CACHE_MAX_ENTRIES: usize = 120;
+
+fn cached_mastery_if_fresh(
+    cache: &parking_lot::RwLock<
+        HashMap<String, (std::time::Instant, Vec<crate::api::types::AgentMasteryEntry>)>,
+    >,
+    puuid: &str,
+) -> Option<Vec<crate::api::types::AgentMasteryEntry>> {
+    let guard = cache.read();
+    let (at, entries) = guard.get(puuid)?;
+    if at.elapsed() < std::time::Duration::from_secs(MASTERY_CACHE_TTL_SECS) {
+        Some(entries.clone())
+    } else {
+        None
+    }
+}
+
+fn store_mastery_cache(
+    cache: &parking_lot::RwLock<
+        HashMap<String, (std::time::Instant, Vec<crate::api::types::AgentMasteryEntry>)>,
+    >,
+    puuid: String,
+    entries: Vec<crate::api::types::AgentMasteryEntry>,
+) {
+    let mut guard = cache.write();
+    if guard.len() >= MASTERY_CACHE_MAX_ENTRIES && !guard.contains_key(&puuid) {
+        if let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+    }
+    guard.insert(puuid, (std::time::Instant::now(), entries));
+}
+
+fn resolve_player_agent_levels(
+    state: &AppState,
+    puuid: &str,
+    agent_name: &str,
+    embedded: Option<&crate::api::types::BonsaiBloomlineInfo>,
+) -> (Option<u32>, Option<u32>) {
+    let embedded_short = embedded
+        .and_then(|b| b.bloomline_short_level)
+        .filter(|&v| v > 0);
+    let embedded_long = embedded
+        .and_then(|b| b.bloomline_long_level)
+        .filter(|&v| v > 0);
+
+    let (cached_short, cached_long) = if !agent_name.is_empty() {
+        cached_mastery_if_fresh(&state.cached_mastery, puuid)
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|e| e.agent.eq_ignore_ascii_case(agent_name))
+            })
+            .map(|e| {
+                (
+                    (e.short_level > 0).then_some(e.short_level),
+                    (e.long_level > 0).then_some(e.long_level),
+                )
+            })
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+
+    (embedded_short.or(cached_short), embedded_long.or(cached_long))
+}
+
+/// Gently populate `cached_mastery` in the background for live-match players.
+/// Waits briefly so the initial MMR + party-history burst clears first, then
+/// spaces single GETs by 250ms so Riot PD is never rate-limited.
+fn queue_mastery_enrichment(
+    state: &AppState,
+    api: &std::sync::Arc<crate::api::ValorantAPI>,
+    match_id: &str,
+    puuids: &[String],
+) {
+    if match_id.is_empty() || puuids.is_empty() {
+        return;
+    }
+
+    {
+        let mut tracked_match = state.mastery_queued_match_id.write();
+        if tracked_match.as_deref() != Some(match_id) {
+            state.mastery_queued_puuids.write().clear();
+            *tracked_match = Some(match_id.to_string());
+        }
+    }
+
+    let to_fetch: Vec<String> = {
+        let mut queued = state.mastery_queued_puuids.write();
+        let mut pending = Vec::new();
+        for p in puuids {
+            if p.is_empty()
+                || queued.contains(p)
+                || cached_mastery_if_fresh(&state.cached_mastery, p).is_some()
+            {
+                continue;
+            }
+            queued.insert(p.clone());
+            pending.push(p.clone());
+        }
+        pending
+    };
+
+    if to_fetch.is_empty() {
+        return;
+    }
+
+    let api = api.clone();
+    let cache = state.cached_mastery.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
+        for (idx, puuid) in to_fetch.into_iter().enumerate() {
+            if !*api.connected.read() {
+                break;
+            }
+            if idx > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            if cached_mastery_if_fresh(&cache, &puuid).is_some() {
+                continue;
+            }
+            if let Some(entries) = api.get_player_agent_mastery(&puuid).await {
+                store_mastery_cache(&cache, puuid, entries);
+            }
+        }
+    });
+}
+
+/// Fetch all non-zero Agent Mastery levels for a player (cached 15 min).
+#[tauri::command]
+pub async fn get_player_agent_mastery(
+    state: State<'_, AppState>,
+    puuid: String,
+) -> Result<Vec<crate::api::types::AgentMasteryEntry>, String> {
+    if puuid.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if let Some(cached) = cached_mastery_if_fresh(&state.cached_mastery, &puuid) {
+        return Ok(cached);
+    }
+
+    if !*state.api.connected.read() {
+        return Err("Not connected".into());
+    }
+
+    match state.api.get_player_agent_mastery(&puuid).await {
+        Some(entries) => {
+            store_mastery_cache(&state.cached_mastery, puuid, entries.clone());
+            Ok(entries)
+        }
+        None => Err("Mastery fetch failed".into()),
+    }
 }
 
 /// Peak rank response type

@@ -1,4 +1,4 @@
-use crate::api::types::{FrequentTeammatesResponse, PlayerSkinData};
+use crate::api::types::{AgentMasteryEntry, FrequentTeammatesResponse, PlayerSkinData};
 use crate::recent_form::RecentFormResponse;
 use crate::api::ValorantAPI;
 use parking_lot::RwLock;
@@ -97,6 +97,14 @@ pub struct AppState {
     pub last_recent_form_lookup: RwLock<Option<std::time::Instant>>,
     pub recent_form_busy: AtomicBool,
 
+    // Agent Mastery (`bloomline/v0/players/{puuid}`) cache with TTL.
+    // Shared between live-roster background enrichment and PlayerPanel/StatsPanel.
+    pub cached_mastery: Arc<RwLock<HashMap<String, (Instant, Vec<AgentMasteryEntry>)>>>,
+    // Tracks which PUUIDs already have a background mastery fetch queued/done for
+    // the current match so repeated 1s polls never re-spawn fetches.
+    pub mastery_queued_match_id: RwLock<Option<String>>,
+    pub mastery_queued_puuids: RwLock<HashSet<String>>,
+
     /// Page says the chat panel is closed and we are not in a match. The hidden
     /// overlay does not trust this: WebView timers are frozen, so the flag goes
     /// stale. Locale below is still updated from the page.
@@ -161,6 +169,9 @@ impl AppState {
             recent_form_cache: RwLock::new(HashMap::new()),
             last_recent_form_lookup: RwLock::new(None),
             recent_form_busy: AtomicBool::new(false),
+            cached_mastery: Arc::new(RwLock::new(HashMap::new())),
+            mastery_queued_match_id: RwLock::new(None),
+            mastery_queued_puuids: RwLock::new(HashSet::new()),
             chat_alerts_enabled: AtomicBool::new(false),
             chat_alert_locale: RwLock::new("tr".to_string()),
             webview_visible: AtomicBool::new(true),

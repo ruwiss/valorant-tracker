@@ -7,6 +7,7 @@ import { useI18n } from "../lib/i18n";
 import { usePanelStore } from "./panelStore";
 import { useLastMatchStore } from "./lastMatchStore";
 import { usePlayerStatsStore } from "./playerStatsStore";
+import { useAgentMasteryStore } from "./agentMasteryStore";
 
 /** Ignore a stale "connected" emit that races a just-clicked reconnect. */
 const RECONNECT_MIN_VISIBLE_MS = 600;
@@ -218,6 +219,7 @@ export const useGameStore = create<GameStore>()(
 
 				if (prev.match_id !== get().gameState.match_id) {
 					usePlayerStatsStore.getState().clearCache();
+					useAgentMasteryStore.getState().clearCache();
 				}
 
 				if (
@@ -241,7 +243,9 @@ export const useGameStore = create<GameStore>()(
 					(updated.rank_tier !== selected.rank_tier ||
 						updated.level !== selected.level ||
 						updated.name !== selected.name ||
-						updated.agent !== selected.agent)
+						updated.agent !== selected.agent ||
+						updated.agent_level !== selected.agent_level ||
+						updated.agent_long_level !== selected.agent_long_level)
 				) {
 					usePanelStore.setState({
 						selectedPlayer: { ...selected, ...updated },

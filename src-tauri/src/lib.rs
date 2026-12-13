@@ -148,6 +148,7 @@ pub fn run() -> RunResult {
             commands::get_cached_image,
             commands::get_recent_form,
             commands::get_peak_rank,
+            commands::get_player_agent_mastery,
             commands::get_frequent_teammates,
             commands::get_storefront,
             commands::get_wallet,

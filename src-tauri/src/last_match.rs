@@ -394,6 +394,10 @@ fn to_last_match_player(
         } else {
             crate::seen_names::encounter_count(&p.subject)
         },
+        agent_long_level: p
+            .bonsai_bloomline
+            .and_then(|b| b.bloomline_long_level)
+            .filter(|&v| v > 0),
     }
 }
 

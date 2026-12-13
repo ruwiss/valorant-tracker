@@ -1896,6 +1896,66 @@ impl ValorantAPI {
         }
     }
 
+    /// Agent Mastery levels (`GET /bloomline/v0/players/{puuid}`).
+    /// Works for self, allies, and enemies. Returns `None` on transient failure
+    /// so callers can retry; `Some(entries)` sorted by lifetime level desc,
+    /// act level desc, agent name asc (only agents with level > 0).
+    pub async fn get_player_agent_mastery(&self, puuid: &str) -> Option<Vec<AgentMasteryEntry>> {
+        if puuid.trim().is_empty() {
+            return Some(Vec::new());
+        }
+        let url = self.pd_url(&format!("/bloomline/v0/players/{}", puuid));
+        match self.get_remote_ex::<BloomlinePlayerResponse>(&url).await {
+            RemoteResult::Ok(data) => Some(Self::parse_bloomline_mastery(data)),
+            RemoteResult::NotFound => Some(Vec::new()),
+            RemoteResult::Transient => None,
+        }
+    }
+
+    pub fn parse_bloomline_mastery(data: BloomlinePlayerResponse) -> Vec<AgentMasteryEntry> {
+        let mut by_agent: HashMap<String, AgentMasteryEntry> = HashMap::new();
+        for entry in data.bonsais {
+            let Some(agent) = crate::agents::name_for_uuid(&entry.bonsai_id) else {
+                continue;
+            };
+            let flourish = entry.flourish.unwrap_or_default();
+            let track_level = entry
+                .track_progress_list
+                .iter()
+                .map(|t| t.track_level)
+                .max()
+                .unwrap_or(0);
+            let long_level = flourish.long_level.max(track_level);
+            let short_level = flourish.short_level;
+            let previous_short_level = flourish.previous_short_level;
+            if long_level == 0 && short_level == 0 {
+                continue;
+            }
+            by_agent
+                .entry(agent.clone())
+                .and_modify(|existing| {
+                    existing.long_level = existing.long_level.max(long_level);
+                    existing.short_level = existing.short_level.max(short_level);
+                    existing.previous_short_level =
+                        existing.previous_short_level.max(previous_short_level);
+                })
+                .or_insert(AgentMasteryEntry {
+                    agent,
+                    short_level,
+                    previous_short_level,
+                    long_level,
+                });
+        }
+        let mut list: Vec<AgentMasteryEntry> = by_agent.into_values().collect();
+        list.sort_by(|a, b| {
+            b.long_level
+                .cmp(&a.long_level)
+                .then_with(|| b.short_level.cmp(&a.short_level))
+                .then_with(|| a.agent.cmp(&b.agent))
+        });
+        list
+    }
+
     /// Like [`get_match_history`], but `None` means the request failed (retry).
     /// `Some(vec)` is a successful parse — empty when the player has no games.
     pub async fn get_match_history_opt(&self, puuid: &str, count: u32) -> Option<Vec<String>> {

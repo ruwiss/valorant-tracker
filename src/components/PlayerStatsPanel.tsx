@@ -3,8 +3,9 @@ import { createPortal } from "react-dom";
 import { CachedImage } from "./CachedImage";
 import { usePanelStore } from "../stores/panelStore";
 import { usePlayerStatsStore } from "../stores/playerStatsStore";
+import { useAgentMasteryStore } from "../stores/agentMasteryStore";
 import { getLocalizedRank, useI18n } from "../lib/i18n";
-import { RANK_TIERS } from "../lib/constants";
+import { AGENT_COLORS, RANK_TIERS } from "../lib/constants";
 import { useAssetsStore } from "../stores/assetsStore";
 
 const VAL_DARK = "bg-[#0f1923]";
@@ -13,6 +14,10 @@ const VAL_WHITE = "text-[#ece8e1]";
 export function PlayerStatsPanel() {
   const { selectedPlayer } = usePanelStore();
   const { fetchStats, getStats, isLoading, getError, clearError, retryAfter } = usePlayerStatsStore();
+  const fetchMastery = useAgentMasteryStore((s) => s.fetchMastery);
+  const mastery = useAgentMasteryStore((s) =>
+    selectedPlayer?.puuid ? s.getMastery(selectedPlayer.puuid) : null,
+  );
   const { t, locale } = useI18n();
   const getAgentIcon = useAssetsStore((s) => s.getAgentIcon);
 
@@ -34,6 +39,12 @@ export function PlayerStatsPanel() {
       fetchStats(puuid);
     }
   }, [puuid, stats, loading, error, isRateLimited, fetchStats]);
+
+  useEffect(() => {
+    if (puuid) {
+      void fetchMastery(puuid);
+    }
+  }, [puuid, fetchMastery]);
 
   const handleRetry = () => {
     if (!puuid || isRateLimited) return;
@@ -238,6 +249,53 @@ export function PlayerStatsPanel() {
                     </div>
                   </div>
                 </div>
+                </Tooltip>
+              </div>
+            )}
+
+            {mastery && mastery.length > 0 && (
+              <div>
+                <SectionHeader title={t("stats.agentMastery")} />
+                <Tooltip text={t("stats.desc.mastery")}>
+                  <div className="mt-1 grid grid-cols-3 gap-1.5">
+                    {mastery.slice(0, 3).map((entry) => {
+                      const icon = getAgentIcon(entry.agent);
+                      const color = AGENT_COLORS[entry.agent.toLowerCase()] || "#768079";
+                      const primaryLevel = entry.long_level > 0 ? entry.long_level : entry.short_level;
+                      const levelClass =
+                        primaryLevel >= 20
+                          ? "text-accent-gold"
+                          : primaryLevel >= 10
+                            ? "text-accent-cyan"
+                            : "text-primary";
+                      return (
+                        <div
+                          key={entry.agent}
+                          className="bg-[#1c252e] border border-white/5 px-2 py-2 flex flex-col items-center text-center min-w-0"
+                        >
+                          {icon && (
+                            <CachedImage
+                              src={icon}
+                              alt={entry.agent}
+                              className="w-7 h-7 rounded-full object-cover mb-1"
+                              style={{ border: `1.5px solid ${color}80` }}
+                            />
+                          )}
+                          <div className="w-full truncate text-[10px] font-bold text-primary capitalize">
+                            {entry.agent}
+                          </div>
+                          <div className={`text-[10px] font-black tabular-nums ${levelClass}`}>
+                            {t("player.agentLevelShort", { n: primaryLevel })}
+                          </div>
+                          {entry.short_level > 0 && (
+                            <div className="text-[8px] font-semibold text-white/35 tabular-nums">
+                              {t("player.agentActLevel", { n: entry.short_level })}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </Tooltip>
               </div>
             )}

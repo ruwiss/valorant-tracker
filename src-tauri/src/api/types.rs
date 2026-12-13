@@ -79,6 +79,74 @@ pub struct PregamePlayerInfo {
     pub character_selection_state: String,
     pub competitive_tier: i32,
     pub player_identity: Option<PlayerIdentity>,
+    #[serde(
+        default,
+        rename = "bonsaiBloomline",
+        alias = "BonsaiBloomline",
+        deserialize_with = "lenient_opt"
+    )]
+    pub bonsai_bloomline: Option<BonsaiBloomlineInfo>,
+}
+
+/// Embedded agent mastery snippet on pregame/coregame/match-details players.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BonsaiBloomlineInfo {
+    #[serde(default, alias = "BloomlineShortLevel")]
+    pub bloomline_short_level: Option<u32>,
+    #[serde(default, alias = "BloomlineLongLevel")]
+    pub bloomline_long_level: Option<u32>,
+}
+
+/// Full player agent mastery response from `GET /bloomline/v0/players/{puuid}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BloomlinePlayerResponse {
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub bonsais: Vec<BonsaiEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BonsaiEntry {
+    #[serde(default, rename = "BonsaiID")]
+    pub bonsai_id: String,
+    #[serde(default)]
+    pub flourish: Option<BonsaiFlourish>,
+    #[serde(default)]
+    pub track_progress_list: Vec<BonsaiTrackProgress>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BonsaiFlourish {
+    #[serde(default)]
+    pub short_level: u32,
+    #[serde(default)]
+    pub previous_short_level: u32,
+    #[serde(default)]
+    pub long_level: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct BonsaiTrackProgress {
+    #[serde(default)]
+    pub track_level: u32,
+}
+
+/// Frontend-facing agent mastery level entry (one per agent with level > 0).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentMasteryEntry {
+    pub agent: String,
+    /// Current Act level (`ShortLevel`).
+    pub short_level: u32,
+    /// Previous Act level (`PreviousShortLevel`).
+    pub previous_short_level: u32,
+    /// Persistent Lifetime level (`LongLevel`).
+    pub long_level: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,6 +238,13 @@ pub struct CoregamePlayerInfo {
     pub team_id: String,
     pub player_identity: Option<PlayerIdentity>,
     pub seasonal_badge_info: Option<SeasonalBadgeInfo>,
+    #[serde(
+        default,
+        rename = "bonsaiBloomline",
+        alias = "BonsaiBloomline",
+        deserialize_with = "lenient_opt"
+    )]
+    pub bonsai_bloomline: Option<BonsaiBloomlineInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +324,12 @@ pub struct PlayerData {
     /// does not include the match currently being played.
     #[serde(default)]
     pub times_seen: u32,
+    /// Selected agent's current Act mastery level (`ShortLevel`), when known.
+    #[serde(default)]
+    pub agent_level: Option<u32>,
+    /// Selected agent's persistent Lifetime mastery level (`LongLevel`), when known.
+    #[serde(default)]
+    pub agent_long_level: Option<u32>,
 }
 
 // Presence types for party detection
@@ -592,6 +673,13 @@ pub struct MatchPlayer {
     pub player_card: Option<String>,
     #[serde(default)]
     pub is_observer: Option<bool>,
+    #[serde(
+        default,
+        rename = "bonsaiBloomline",
+        alias = "BonsaiBloomline",
+        deserialize_with = "lenient_opt"
+    )]
+    pub bonsai_bloomline: Option<BonsaiBloomlineInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -722,6 +810,9 @@ pub struct LastMatchPlayer {
     /// Finished matches shared with this player, including the one this card recaps.
     #[serde(default)]
     pub times_seen: u32,
+    /// Played agent's persistent Lifetime mastery level (`LongLevel`) from match-details.
+    #[serde(default)]
+    pub agent_long_level: Option<u32>,
 }
 
 // Loadout types
@@ -1353,5 +1444,76 @@ mod tests {
         let pd: PresencePrivate = serde_json::from_str(raw).expect("presence");
         assert_eq!(pd.queue_id.as_deref(), Some("competitive"));
         assert!(pd.party_owner_match_score_ally_team.is_none());
+    }
+
+    #[test]
+    fn parses_bonsai_bloomline_on_coregame_and_match_details() {
+        let cg = parse_coregame(
+            r#"{
+                "MapID": "/Game/Maps/Ascent/Ascent",
+                "Players": [{
+                    "Subject": "p1",
+                    "CharacterID": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+                    "TeamID": "Blue",
+                    "bonsaiBloomline": {
+                        "bloomlineShortLevel": 7,
+                        "bloomlineFlourishID": "00000000-0000-0000-0000-000000000000"
+                    }
+                }]
+            }"#,
+        );
+        let bl = cg.players[0].bonsai_bloomline.as_ref().expect("bloomline");
+        assert_eq!(bl.bloomline_short_level, Some(7));
+        assert_eq!(bl.bloomline_long_level, None);
+
+        let md: MatchDetailsResponse = serde_json::from_str(
+            r#"{
+                "players": [{
+                    "subject": "p1",
+                    "bonsaiBloomline": {
+                        "bloomlineLongLevel": 24
+                    }
+                }]
+            }"#,
+        )
+        .expect("match details");
+        let mp = &md.players.unwrap()[0];
+        assert_eq!(
+            mp.bonsai_bloomline.as_ref().and_then(|b| b.bloomline_long_level),
+            Some(24)
+        );
+    }
+
+    #[test]
+    fn parses_bloomline_player_response() {
+        let raw = r#"{
+            "Subject": "p1",
+            "Bonsais": [
+                {
+                    "BonsaiID": "add6443a-41bd-e414-f6ad-e58d267f4e95",
+                    "Flourish": {
+                        "ShortLevel": 11,
+                        "PreviousShortLevel": 10,
+                        "LongLevel": 21,
+                        "Points": 58881
+                    },
+                    "TrackProgressList": [{ "TrackID": "t1", "TrackLevel": 21 }]
+                },
+                {
+                    "BonsaiID": "601dbbe7-43ce-be57-2a40-4abd24953621",
+                    "Flourish": {},
+                    "TrackProgressList": [{ "TrackID": "t2" }]
+                }
+            ]
+        }"#;
+        let resp: BloomlinePlayerResponse = serde_json::from_str(raw).expect("bloomline resp");
+        assert_eq!(resp.bonsais.len(), 2);
+        let jett = &resp.bonsais[0];
+        assert_eq!(jett.bonsai_id, "add6443a-41bd-e414-f6ad-e58d267f4e95");
+        let f = jett.flourish.as_ref().expect("flourish");
+        assert_eq!(f.short_level, 11);
+        assert_eq!(f.previous_short_level, 10);
+        assert_eq!(f.long_level, 21);
+        assert_eq!(jett.track_progress_list[0].track_level, 21);
     }
 }

@@ -356,6 +356,7 @@ mod tests {
             player_card_id: None,
             name_from_history: false,
             times_seen: 0,
+            agent_long_level: None,
             kills: 0,
             deaths: 0,
             assists: 0,
